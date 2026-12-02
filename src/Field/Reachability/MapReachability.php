@@ -4,9 +4,12 @@ namespace Ichiloto\Engine\Field\Reachability;
 
 use Ichiloto\Engine\Progression\WorldAbilityCatalog;
 use Ichiloto\Engine\Core\CellArea;
+use Ichiloto\Engine\Core\Vector2;
 use Ichiloto\Engine\Core\WorldConditionExclusion;
 use Ichiloto\Engine\Events\Enumerations\CollisionType;
 use Ichiloto\Engine\Events\Enumerations\EventEngagement;
+use Ichiloto\Engine\Events\Triggers\EventTrigger;
+use Ichiloto\Engine\Events\Triggers\TransferPlayerTrigger;
 use Ichiloto\Engine\Field\InteractionReach;
 use Ichiloto\Engine\Field\MapTrigger;
 use Ichiloto\Engine\Field\NpcPlacement;
@@ -35,6 +38,8 @@ use Ichiloto\Engine\Field\NpcPlacement;
  */
 final readonly class MapReachability
 {
+  private const array WALK_DIRECTIONS = [[0, -1], [1, 0], [0, 1], [-1, 0]];
+
   /**
    * Steps a player may walk on from first reaching an interaction's subject
    * to where it answers before the approach counts as walking round it.
@@ -109,7 +114,7 @@ final readonly class MapReachability
       $remaining = $steps[self::key($x, $y)];
       $back = null;
       // Walking back, the previous step's heading comes first, then the fixed order.
-      $headings = [[0, -1], [1, 0], [0, 1], [-1, 0]];
+      $headings = self::WALK_DIRECTIONS;
       if ($heading !== null) {
         array_unshift($headings, $heading);
       }
@@ -150,14 +155,58 @@ final readonly class MapReachability
    */
   public function analyzeNpcEgress(array $origin, iterable $presentNpcs, int $arrangementLimit = 10_000): NpcEgressReport
   {
+    return $this->searchNpcEgress($origin, $presentNpcs, $this->events, [], $arrangementLimit);
+  }
+
+  /**
+   * Checks authored exits and entry gates in the loaded campaign state.
+   * The supplied triggers have already been bound and restored by the map loader.
+   *
+   * @param array{int, int} $origin
+   * @param iterable<\Ichiloto\Engine\Field\Npc> $presentNpcs
+   * @param iterable<EventTrigger> $boundEvents
+   */
+  public function analyzeSavedNpcEgress(array $origin, iterable $presentNpcs, iterable $boundEvents,
+    int $arrangementLimit = 10_000): NpcEgressReport
+  {
+    $transfers = [];
+    $refusedSteps = [];
+    foreach ($boundEvents as $event) {
+      if ($event instanceof TransferPlayerTrigger && !$event->isComplete && $event->isAvailable()) {
+        $transfers[] = new ReachabilityEvent($event->area, $event::class, $event->marker, $event->engagement, $event->facing);
+      }
+      foreach ($event->area->cells as [$x, $y]) {
+        $destination = new Vector2($x, $y);
+        $destinationKey = self::key($x, $y);
+        foreach (self::WALK_DIRECTIONS as [$dx, $dy]) {
+          $from = new Vector2($x - $dx, $y - $dy);
+          if ($event->getEntryRefusal($from, $destination) !== null) {
+            $refusedSteps[self::key($x - $dx, $y - $dy)][$destinationKey] = true;
+          }
+        }
+      }
+    }
+
+    return $this->searchNpcEgress($origin, $presentNpcs, $transfers, $refusedSteps, $arrangementLimit);
+  }
+
+  /**
+   * @param array{int, int} $origin
+   * @param iterable<\Ichiloto\Engine\Field\Npc> $presentNpcs
+   * @param ReachabilityEvent[] $events
+   * @param array<string, array<string, true>> $refusedSteps
+   */
+  private function searchNpcEgress(array $origin, iterable $presentNpcs, array $events, array $refusedSteps,
+    int $arrangementLimit): NpcEgressReport
+  {
     [$x, $y] = $origin;
     if (! $this->canStandOn($x, $y, [])) {
       return new NpcEgressReport(NpcEgressStatus::NO_INITIAL_EXIT, 0);
     }
 
-    $exits = $this->getExitCells();
+    $exits = $this->getExitCells($events);
     $actionExits = [];
-    foreach ($this->events as $event) {
+    foreach ($events as $event) {
       if ($event->isExit && $event->engagement === EventEngagement::FACING) {
         foreach ($event->getStandingArea()->cells as [$approachX, $approachY]) {
           $actionExits[self::key($approachX, $approachY)] = true;
@@ -165,19 +214,32 @@ final readonly class MapReachability
       }
     }
     $originKey = self::key(...$origin);
-    $canWalkOut = function (array $occupied) use ($origin, $originKey, $exits, $actionExits): bool {
+    $canWalkOut = function (array $occupied) use ($origin, $originKey, $exits, $actionExits, $refusedSteps): bool {
       if ($exits === [] && $actionExits === []) {
         return false;
       }
 
-      $distances = $this->measureWalks([$origin], $occupied);
+      $distances = $this->measureWalks([$origin], $occupied, $exits, $refusedSteps);
       if (array_intersect_key($distances, $actionExits) !== []) {
         return true;
       }
       $reachedExits = array_intersect_key($distances, $exits);
       unset($reachedExits[$originKey]);
+      if ($reachedExits !== []) {
+        return true;
+      }
       // On an exit at load, walking off and back counts as using it.
-      return $reachedExits !== [] || (isset($exits[$originKey]) && !isset($occupied[$originKey]) && count($distances) > 1);
+      if (!isset($exits[$originKey]) || isset($occupied[$originKey])) {
+        return false;
+      }
+      foreach (self::WALK_DIRECTIONS as [$dx, $dy]) {
+        $neighbor = self::key($origin[0] + $dx, $origin[1] + $dy);
+        if (isset($distances[$neighbor]) && !isset($refusedSteps[$neighbor][$originKey])) {
+          return true;
+        }
+      }
+
+      return false;
     };
 
     return new NpcEgressSearch($this->canStandOn(...), $canWalkOut, $origin)->search($presentNpcs, $arrangementLimit);
@@ -337,11 +399,13 @@ final readonly class MapReachability
    *
    * @param list<array{int, int}> $starts Cells on the map where the player arrives.
    * @param array<string, true> $blocked Cells NPCs stand on.
+   * @param array<string, true>|null $exits Cells that end the walk.
+   * @param array<string, array<string, true>> $refusedSteps Entry refusals keyed by origin and destination.
    * @return array<string, int> Steps keyed "x,y".
    */
-  private function measureWalks(array $starts, array $blocked): array
+  private function measureWalks(array $starts, array $blocked, ?array $exits = null, array $refusedSteps = []): array
   {
-    $exits = $this->getExitCells();
+    $exits ??= $this->getExitCells();
 
     $steps = [];
     $queue = [];
@@ -359,19 +423,20 @@ final readonly class MapReachability
 
     for ($index = 0; $index < count($queue); $index++) {
       [$x, $y] = $queue[$index];
+      $current = self::key($x, $y);
 
       // Arriving on an exit is allowed; stepping onto one leaves the map.
-      if (isset($exits[self::key($x, $y)]) && ! isset($arrivals[self::key($x, $y)])) {
+      if (isset($exits[$current]) && ! isset($arrivals[$current])) {
         continue;
       }
 
-      foreach ([[0, -1], [1, 0], [0, 1], [-1, 0]] as [$dx, $dy]) {
+      foreach (self::WALK_DIRECTIONS as [$dx, $dy]) {
         $nx = $x + $dx;
         $ny = $y + $dy;
         $key = self::key($nx, $ny);
 
-        if (! isset($steps[$key]) && $this->canStandOn($nx, $ny, $blocked)) {
-          $steps[$key] = $steps[self::key($x, $y)] + 1;
+        if (! isset($steps[$key]) && ! isset($refusedSteps[$current][$key]) && $this->canStandOn($nx, $ny, $blocked)) {
+          $steps[$key] = $steps[$current] + 1;
           $queue[] = [$nx, $ny];
         }
       }
@@ -412,12 +477,15 @@ final readonly class MapReachability
     return $blocked;
   }
 
-  /** @return array<string, true> Cells that take the player off the map, keyed "x,y". */
-  private function getExitCells(): array
+  /**
+   * @param ReachabilityEvent[]|null $events
+   * @return array<string, true> Cells that take the player off the map, keyed "x,y".
+   */
+  private function getExitCells(?array $events = null): array
   {
     $exits = [];
 
-    foreach ($this->getExitAreas() as $area) {
+    foreach ($this->getExitAreas($events ?? $this->events) as $area) {
       foreach ($area->cells as [$x, $y]) {
         $exits[self::key($x, $y)] = true;
       }
@@ -426,12 +494,15 @@ final readonly class MapReachability
     return $exits;
   }
 
-  /** @return CellArea[] Areas that take the player off the map. */
-  private function getExitAreas(): array
+  /**
+   * @param ReachabilityEvent[] $events
+   * @return CellArea[] Areas that take the player off the map.
+   */
+  private function getExitAreas(array $events): array
   {
     $areas = array_map(static fn(MapTrigger $trigger): CellArea => CellArea::fromRect($trigger->area), $this->edgeTriggers);
 
-    foreach ($this->events as $event) {
+    foreach ($events as $event) {
       // Standing on any walkable cell of an exit leaves the map, a faced object's included;
       // a solid object cell is never reached, so including it changes nothing.
       if ($event->isExit) {
