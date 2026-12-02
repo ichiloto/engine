@@ -60,6 +60,7 @@ final readonly class NpcEgressSearch
 
     $queue = [$starts];
     $seen = [serialize($starts) => true];
+    $budgetExhausted = false;
 
     for ($head = 0; $head < count($queue); $head++) {
       $arrangement = $queue[$head];
@@ -74,6 +75,11 @@ final readonly class NpcEgressSearch
         return new NpcEgressReport(NpcEgressStatus::CAN_BLOCK_EXIT, $head + 1, $witness);
       }
 
+      // Already queued arrangements can still prove that the exit is blocked.
+      if ($budgetExhausted) {
+        continue;
+      }
+
       $blocked = $occupied + $player;
       foreach ($arrangement as $index => $cell) {
         foreach ($this->getSteps($walkers[$index], $cell, $blocked) as $next) {
@@ -84,7 +90,8 @@ final readonly class NpcEgressSearch
             continue;
           }
           if (count($queue) >= $limit) {
-            return new NpcEgressReport(NpcEgressStatus::SEARCH_LIMIT, $head + 1);
+            $budgetExhausted = true;
+            break 2;
           }
           $seen[$key] = true;
           $queue[] = $moved;
@@ -92,7 +99,7 @@ final readonly class NpcEgressSearch
       }
     }
 
-    return new NpcEgressReport(NpcEgressStatus::CLEAR, count($queue));
+    return new NpcEgressReport($budgetExhausted ? NpcEgressStatus::SEARCH_LIMIT : NpcEgressStatus::CLEAR, count($queue));
   }
 
   /** @param array{int, int} $start
