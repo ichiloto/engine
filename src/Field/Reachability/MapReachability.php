@@ -139,6 +139,50 @@ final readonly class MapReachability
     return $this->canStandOn($x, $y, $blocked) ? null : $this->describeBlockedCell($x, $y, $blocked);
   }
 
+  /**
+   * Checks whether wanderers can close every authored route out from one position
+   * in a resolved campaign preview. The caller supplies the visible cast for that
+   * specific scene. Exit geometry assumes authored transfers are available, as
+   * in the rest of this class.
+   *
+   * @param array{int, int} $origin
+   * @param iterable<\Ichiloto\Engine\Field\Npc> $presentNpcs
+   */
+  public function analyzeNpcEgress(array $origin, iterable $presentNpcs, int $arrangementLimit = 10_000): NpcEgressReport
+  {
+    [$x, $y] = $origin;
+    if (! $this->canStandOn($x, $y, [])) {
+      return new NpcEgressReport(NpcEgressStatus::NO_INITIAL_EXIT, 0);
+    }
+
+    $exits = $this->getExitCells();
+    $actionExits = [];
+    foreach ($this->events as $event) {
+      if ($event->isExit && $event->engagement === EventEngagement::FACING) {
+        foreach ($event->getStandingArea()->cells as [$approachX, $approachY]) {
+          $actionExits[self::key($approachX, $approachY)] = true;
+        }
+      }
+    }
+    $originKey = self::key(...$origin);
+    $canWalkOut = function (array $occupied) use ($origin, $originKey, $exits, $actionExits): bool {
+      if ($exits === [] && $actionExits === []) {
+        return false;
+      }
+
+      $distances = $this->measureWalks([$origin], $occupied);
+      if (array_intersect_key($distances, $actionExits) !== []) {
+        return true;
+      }
+      $reachedExits = array_intersect_key($distances, $exits);
+      unset($reachedExits[$originKey]);
+      // On an exit at load, walking off and back counts as using it.
+      return $reachedExits !== [] || (isset($exits[$originKey]) && !isset($occupied[$originKey]) && count($distances) > 1);
+    };
+
+    return new NpcEgressSearch($this->canStandOn(...), $canWalkOut, $origin)->search($presentNpcs, $arrangementLimit);
+  }
+
   /** Whether stepping onto a cell takes the player off the map: a transfer, exit event or edge trigger is there. */
   public function isLeavingMapAt(int $x, int $y): bool
   {
