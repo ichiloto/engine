@@ -3,6 +3,7 @@
 use Ichiloto\Engine\IO\Console\TerminalText;
 use Ichiloto\Engine\IO\Console\SgrColorParser;
 use Ichiloto\Engine\IO\Enumerations\Color;
+use Symfony\Component\Console\Formatter\OutputFormatter;
 
 it('derives contrasting terminal flash backgrounds from the canonical palette', function () {
   $dark = SgrColorParser::parse(Color::BLUE->getContrastingBackgroundSequence() . 'X');
@@ -279,23 +280,33 @@ it('formats each styled string as the shared formatter would format it whole fro
   }
 });
 
-it('formats a long styled row in time that grows with its length, not with its length per tag', function () {
-  // A world map row is a run of styled segments; each segment here is the same, so a row four
-  // times longer is four times the work. Formatting it whole would cost its length for every tag.
-  $row = static fn(int $segments): string => str_repeat('<fg=green>♣♣♣</><fg=bright-green>,,</>', $segments);
-  $least = static function (string $text): float {
-    $best = INF;
-    for ($run = 0; $run < 5; $run++) {
-      $start = hrtime(true);
-      TerminalText::formatStyles($text);
-      $best = min($best, hrtime(true) - $start);
+it('formats a long styled row without rescanning it for every tag', function () {
+  // Symfony counts graphemes before each tag. Short pieces give it bounded
+  // work per tag even when the complete row contains many styled segments.
+  $segment = '<fg=green>♣♣♣</><fg=bright-green>,,</>';
+  $row = str_repeat($segment, 400);
+  $probe = new class(true) extends OutputFormatter {
+    /** @var list<int> */
+    public array $pieceSizes = [];
+
+    public function format(?string $message): ?string
+    {
+      $this->pieceSizes[] = strlen($message ?? '');
+      return parent::format($message);
     }
-    return $best;
   };
-  $short = $least($row(100));
-  $long = $least($row(400));
-  // Linear work gives about 4; work per tag across the whole row gives about 16.
-  expect($long / $short)->toBeLessThan(8.0);
+  $formatter = new ReflectionProperty(TerminalText::class, 'formatter');
+  $previous = $formatter->getValue();
+  $formatter->setValue(null, $probe);
+  try {
+    $formatted = TerminalText::formatStyles($row);
+    expect($probe->pieceSizes)->not->toBeEmpty()
+      ->and(array_sum($probe->pieceSizes))->toBe(strlen($row))
+      ->and(max($probe->pieceSizes))->toBeLessThanOrEqual(strlen($segment))
+      ->and(TerminalText::stripAnsi($formatted))->toBe(str_repeat('♣♣♣,,', 400));
+  } finally {
+    $formatter->setValue(null, $previous);
+  }
 });
 
 
