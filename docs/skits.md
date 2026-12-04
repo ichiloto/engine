@@ -127,6 +127,14 @@ playback still checks its current map and story conditions. An unknown or gated
 Skit fails with a diagnostic. An already seen Skit completes immediately so a
 retried enclosing story script can continue without replaying its conversation.
 
+`where` accepts a map ID or a list of map IDs. The skit is available on any
+listed map while its `conditions` hold. Help players find a conversation
+at the intended point in the story by pairing an opening event with an
+inverted closing event. Use `present_actor` conditions when the speakers
+must be present in the party. A skit can be offered again if the player
+returns to a listed map before its story window closes and it is still unseen.
+Omit `where` when a skit is appropriate on any map.
+
 `SkitManager::beginSkitPlayback()` prepares the same current speaker, expression,
 voice, participant and place bindings used by optional playback. Its
 `SkitPlaybackOperation` advances on field ticks through `ModalEventPresentation`,
