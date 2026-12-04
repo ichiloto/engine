@@ -27,7 +27,7 @@ use Throwable;
  *   'title' => 'Breakfast Banter',
  *   'trigger' => 'prompt',             // script selects play_skit only; prompt is the existing default
  *   'sounds' => ['open' => 'DeviceOn', 'close' => 'DeviceOff'], // optional reusable SFX cues
- *   'where' => 'happyville/home',      // optional map gate; omit for anywhere
+ *   'where' => ['happyville/home'],    // optional map gate; a single map ID is also accepted
  *   'backdrop' => 'Graphics/Skits/Home/Kitchen.png', // optional; only when the content needs this setting
  *   'conditions' => [ …trigger conditions… ],
  *   'beats' => [
@@ -256,9 +256,7 @@ class SkitManager
       return false;
     }
 
-    $where = trim(strval($skit['where'] ?? ''));
-
-    if ($where !== '' && strcasecmp($where, $this->gameScene->currentMapId) !== 0) {
+    if (!SkitPlaybackDefinition::fromArray($skit, "Skit {$skitId}")->allowsMap($this->gameScene->currentMapId)) {
       return false;
     }
 
