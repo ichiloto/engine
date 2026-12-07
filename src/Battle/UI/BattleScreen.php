@@ -456,7 +456,8 @@ class BattleScreen implements CanRender, CanUpdate
       $hasScaledField ? fn(array $scales): array => $this->battleScene->graphicalPresentation->collectScaledFieldResources($playback,
         $scales, $this->fieldWindow->getPoseElapsedSeconds(),
         $runtime->supports(\Ichiloto\Engine\Rendering\Transport\RendererSessionConfig::CANVAS_IMAGE_FLIP),
-        $runtime->supports(\Ichiloto\Engine\Rendering\Transport\RendererSessionConfig::CANVAS_IMAGE_BOTTOM_FADE)) : null);
+        $runtime->supports(\Ichiloto\Engine\Rendering\Transport\RendererSessionConfig::CANVAS_IMAGE_BOTTOM_FADE)) : null,
+      arena: $this->battleScene->graphicalPresentation->arena);
   }
 
   public function setCommandResourceStream(\Ichiloto\Engine\Battle\Presentation\BattleCommandResourceStream $stream): void

@@ -69,7 +69,8 @@ final readonly class BattleCommandTimeline
 
   public function requiresImagePreparation(): bool
   {
-    return $this->actionPoseOverride !== null || $this->timeline->getImageSources() !== [];
+    return $this->actionPoseOverride !== null || $this->timeline->getImageSources() !== []
+      || array_any($this->cinematicStages, static fn(CinematicStage $stage): bool => isset($stage->data['arenaBackdrops']));
   }
 
   public function requiresGraphicalAnchorCapture(): bool

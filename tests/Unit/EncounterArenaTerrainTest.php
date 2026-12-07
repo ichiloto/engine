@@ -2,6 +2,8 @@
 
 use Ichiloto\Engine\Battle\Presentation\BattleArenaBindings;
 use Ichiloto\Engine\Battle\Presentation\BattleArenaDefinition;
+use Ichiloto\Engine\Battle\Presentation\BattleArenaSetting;
+use Ichiloto\Engine\Battle\Presentation\BattleCanvasLayout;
 use Ichiloto\Engine\Battle\Presentation\BattlePresentationCatalog;
 use Ichiloto\Engine\Core\PackedGrid;
 use Ichiloto\Engine\Core\Vector2;
@@ -77,6 +79,58 @@ it('draws a battle on its arena\'s variant for the terrain it started on', funct
     ->and($catalog->getArenaFor(terrainBattle(['battleArena' => 'arena.region', 'battleTerrain' => 'grassland']))->name)->toBe('Region')
     ->and($catalog->resolveArenaVariant('arena.region', 'grassland')->isMissingVariant)->toBeFalse();
 });
+
+it('uses the resolved arena’s authored environment and keeps legacy arenas without lighting', function () {
+  $bindings = BattleArenaBindings::getFromArray(['default' => 'arena.region', 'arenas' => [
+    'arena.region' => [
+      'name' => 'Region', 'background' => ['image' => 'Graphics/Region.png'],
+      'setting' => 'outdoor',
+      'lighting' => ['ambient' => ['tint' => '#C0DEFF', 'intensity' => .25],
+        'key' => ['color' => '#FFF5DD', 'direction' => 225, 'strength' => .75]],
+      'variants' => ['grassland' => 'arena.region', 'woodland' => 'arena.hall'],
+    ],
+    'arena.hall' => [
+      'name' => 'Hall', 'background' => ['image' => 'Graphics/Hall.png'], 'setting' => 'indoor',
+      'lighting' => ['ambient' => ['tint' => '#99887a', 'intensity' => .2]],
+      'shadow' => ['strength' => 1.5],
+    ],
+    'arena.legacy' => ['name' => 'Legacy', 'background' => ['image' => 'Graphics/Legacy.png']],
+  ]]);
+  $catalog = (new BattlePresentationCatalog([], [], [], ui: new BattleCanvasLayout(1350, 720)))->bindArenas($bindings);
+  $region = $catalog->getArenaFor(terrainBattle(['battleTerrain' => 'grassland']));
+  $hall = $catalog->getArenaFor(terrainBattle(['battleTerrain' => 'woodland']));
+  $legacy = $catalog->getArenaFor(terrainBattle(['battleArena' => 'arena.legacy']));
+
+  expect($region->setting)->toBe(BattleArenaSetting::OUTDOOR)
+    ->and($region->lighting->ambient)->toBe(['tint' => '#c0deff', 'intensity' => .25])
+    ->and($region->lighting->key)->toBe(['direction' => 225.0, 'color' => '#fff5dd', 'strength' => .75])
+    ->and($hall->setting)->toBe(BattleArenaSetting::INDOOR)
+    ->and($hall->lighting->ambient)->toBe(['tint' => '#99887a', 'intensity' => .2])
+    ->and($hall->lighting->key)->toBeNull()
+    ->and($hall->shadowLight->strength)->toBe(1.5)
+    ->and($legacy->setting)->toBeNull()
+    ->and($legacy->lighting)->toBeNull();
+});
+
+it('refuses malformed authored arena settings and light data at the shared binding boundary', function (array $entry, string $path) {
+  $read = static fn() => BattleArenaBindings::getFromArray(['arenas' => ['arena.example' => [
+    'name' => 'Example', 'background' => ['image' => 'Graphics/Example.png'], ...$entry,
+  ]]]);
+
+  expect($read)->toThrow(InvalidArgumentException::class, "arenas.arena.example.{$path}");
+})->with([
+  'unsupported setting' => [['setting' => 'dusk'], 'setting'],
+  'untyped setting' => [['setting' => 42], 'setting'],
+  'light without ambient' => [['lighting' => []], 'lighting'],
+  'unrecognised light input' => [['lighting' => ['ambient' => [], 'pools' => []]], 'lighting'],
+  'invalid ambient tint' => [['lighting' => ['ambient' => ['tint' => '#fff', 'intensity' => .5]]], 'lighting.ambient.tint'],
+  'coerced intensity' => [['lighting' => ['ambient' => ['tint' => '#ffffff', 'intensity' => '0.5']]], 'lighting.ambient.intensity'],
+  'nonfinite intensity' => [['lighting' => ['ambient' => ['tint' => '#ffffff', 'intensity' => INF]]], 'lighting.ambient.intensity'],
+  'out of range direction' => [['lighting' => ['ambient' => ['tint' => '#ffffff', 'intensity' => .1],
+    'key' => ['direction' => 360, 'color' => '#ffffff', 'strength' => .3]]], 'lighting.key.direction'],
+  'overbright key' => [['lighting' => ['ambient' => ['tint' => '#ffffff', 'intensity' => .1],
+    'key' => ['direction' => 0, 'color' => '#ffffff', 'strength' => 1.01]]], 'lighting.key.strength'],
+]);
 
 it('falls back to the arena\'s own background for a missing variant and reports it', function () {
   $catalog = terrainArenaCatalog();

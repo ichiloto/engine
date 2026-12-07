@@ -12,6 +12,9 @@ use Ichiloto\Engine\Util\Stores\EnemyStore;
 use Ichiloto\Engine\Util\Stores\ItemStore;
 use Ichiloto\Engine\Battle\BattleCommandCatalog;
 use Ichiloto\Engine\Battle\BattleCommandType;
+use Ichiloto\Engine\Battle\Presentation\BattleArenaBindings;
+use Ichiloto\Engine\Battle\Presentation\BattleCanvasLayout;
+use Ichiloto\Engine\Battle\Presentation\BattlePresentationCatalog;
 use Ichiloto\Engine\Scenes\Arena\BattleTestLoadoutCatalog;
 use Ichiloto\Engine\Entities\Skills\SkillCatalog;
 use Ichiloto\Engine\Cutscenes\Summons\SummonCutsceneLibrary;
@@ -51,6 +54,30 @@ afterEach(function () {
     RecursiveIteratorIterator::CHILD_FIRST);
   foreach ($files as $file) { $file->isDir() ? rmdir($file->getPathname()) : unlink($file->getPathname()); }
   rmdir($this->root);
+});
+
+it('preserves the battle test terrain through a preset and resolves its arena variant', function () {
+  $arena = BattleArenaBindings::getFromArray(['arenas' => [
+    'arena.region' => ['name' => 'Region', 'background' => ['image' => 'Graphics/Region.png'],
+      'variants' => ['woodland' => 'arena.woodland']],
+    'arena.woodland' => ['name' => 'Woodland', 'background' => ['image' => 'Graphics/Woodland.png']],
+  ]]);
+  $catalog = (new BattlePresentationCatalog([], [], [], ui: new BattleCanvasLayout(1350, 720)))->bindArenas($arena);
+  $settings = ['arena' => 'arena.region', 'terrain' => 'woodland'];
+  $expected = ['battleArena' => 'arena.region', 'battleTerrain' => 'woodland'];
+  foreach ([$settings, [...$settings, 'members' => [['actor' => 'hero', 'level' => 1]]]] as $entry) {
+    $test = ProjectBattleTest::fromArray($entry);
+    $setup = $test->createSetup($this->actors, ['hero'], 3);
+    $edited = $setup->withArena('arena.region')->withMember(1, new BattleTestMember('veteran', 1))
+      ->withMember(1, null)->withBattleSize(2)->withInventory([])->withFirstStrike(null);
+    expect($test->toArray()['terrain'])->toBe('woodland')
+      ->and($edited->getBattleSettings())->toBe($expected)
+      ->and($catalog->getArenaForSettings($edited->getBattleSettings())->name)->toBe('Woodland')
+      ->and($catalog->getArenaForSettings($edited->withTerrain(null)->getBattleSettings())->name)->toBe('Region');
+  }
+  expect(fn() => ProjectBattleTest::fromArray(['terrain' => 'Deep Woods']))->toThrow(InvalidArgumentException::class, 'terrain')
+    ->and(fn() => ProjectBattleTest::fromArray(['members' => [['actor' => 'hero', 'level' => 1]], 'terrain' => 1]))
+    ->toThrow(InvalidArgumentException::class, 'terrain');
 });
 
 function writeBattleLoadoutSources(string $root): void

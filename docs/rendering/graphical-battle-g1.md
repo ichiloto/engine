@@ -538,6 +538,68 @@ battler's, which a staged field needs; art outside the authored areas and a
 target cursor with no room are still reported. Diagnostics never move
 battlers.
 
+### Arena setting and scene light
+
+An arena can describe its environment with `setting` and `lighting` in
+`Data/Presentation/arenas.php`. Use `outdoor`, `indoor` or `underground`
+for the setting. Each terrain variant supplies its own values when the
+battle resolves to that arena. An arena without these fields has no
+authored setting or scene light. Its contact shadows use the separate
+`shadow` entry.
+
+```php
+'setting' => 'outdoor',
+'lighting' => [
+  'ambient' => ['tint' => '#c0deff', 'intensity' => 0.25],
+  'key' => ['direction' => 225, 'color' => '#fff5dd', 'strength' => 0.75],
+],
+```
+
+The tint and colour are sRGB swatches. Intensity and strength each range
+from 0 to 1 in linear light. Direction is the bearing toward the key in
+the arena plane, clockwise from screen right. Use 0 for right, 90 for
+below, 180 for left and 270 for above. Leave out `key` for a scene with
+ambient light alone. These fields describe the scene for presentations
+that consume them.
+
+A battle cinematic can select its background on the stage clock with
+`stage.arenaBackdrops`. Start the list at the first active stage frame.
+Use `source: 'arena'` to draw the encounter's resolved background with
+its authored crop. Use `source: 'setting'` with an asset map to draw
+family artwork through the stage camera. Each key holds to the next
+one or to `restoreFrame`, when the live battlefield returns.
+
+```php
+'arenaBackdrops' => [
+  ['id' => 'opening', 'frame' => 0, 'source' => 'arena'],
+  ['id' => 'scenery', 'frame' => 19, 'source' => 'setting', 'assets' => [
+    'outdoor' => 'Graphics/Effects/Outdoor.png',
+    'indoor' => 'Graphics/Effects/Indoor.png',
+    'underground' => 'Graphics/Effects/Underground.png',
+  ]],
+],
+'arenaLightingTracks' => ['actor'],
+```
+
+`arenaLightingTracks` names the stage image tracks that use the resolved
+arena's scene light. Use it for actors that receive the surrounding
+light. Leave self-lit effects such as a glow on their own tracks. The
+ambient and key contributions combine in linear light and are scaled
+to keep the brightest channel within the painted range. The stage then
+applies a bounded display gain that matches the combined light at white.
+The key bearing describes the plate's lighting direction. Flat stage
+drawings receive one uniform colour treatment per selected track.
+
+The Battle Test and live battle supply the arena for both fields.
+The Records Guide, inn rests and field stage commands load standalone
+stage timelines. Author those timelines with a stage background and
+image tracks that supply their own scenery and colour.
+
+Preview the stage with the same arena and optional encounter terrain
+as its Battle Test. The preset's `terrain` is an encounter terrain id
+and selects a variant through the battle arena resolver. Use the
+catalog's logical battle canvas dimensions in an arena-backed preview.
+
 ### Surface Contact And Elevation
 
 Andrew, 21 October 2026: "can we have a shadow system for battlers. That way

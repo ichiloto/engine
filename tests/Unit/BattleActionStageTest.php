@@ -4,12 +4,28 @@ use Ichiloto\Engine\Animations\Timelines\CompiledEffectTimeline;
 use Ichiloto\Engine\Animations\Timelines\EffectPresentation;
 use Ichiloto\Engine\Animations\Timelines\EffectTimelineValidator;
 use Ichiloto\Engine\Battle\BattleTurnTimings;
+use Ichiloto\Engine\Battle\Presentation\BattleArenaDefinition;
+use Ichiloto\Engine\Battle\Presentation\BattleArenaLighting;
+use Ichiloto\Engine\Battle\Presentation\BattleArenaSetting;
+use Ichiloto\Engine\Battle\Presentation\BattleCanvasLayout;
 use Ichiloto\Engine\Battle\Presentation\BattleCommandPlayback;
 use Ichiloto\Engine\Battle\Presentation\BattleCommandTimeline;
+use Ichiloto\Engine\Battle\Presentation\BattleEffectResources;
 use Ichiloto\Engine\Battle\Presentation\BattlePoseRole;
+use Ichiloto\Engine\Battle\Presentation\BattlePresentationCatalog;
+use Ichiloto\Engine\Battle\Presentation\GraphicalBattlePresentation;
+use Ichiloto\Engine\Battle\UI\BattleFieldWindow;
 use Ichiloto\Engine\Cutscenes\Presentation\CinematicStagePresentation;
+use Ichiloto\Engine\Cutscenes\Presentation\CinematicStageSession;
 use Ichiloto\Engine\Entities\Character;
+use Ichiloto\Engine\Entities\Party;
 use Ichiloto\Engine\Entities\Stats;
+use Ichiloto\Engine\Entities\Troop;
+use Ichiloto\Engine\Rendering\Presentation\Canvas\CanvasImage;
+use Ichiloto\Engine\Rendering\Presentation\Canvas\CanvasRectangle;
+use Ichiloto\Engine\Rendering\Presentation\PresentationSession;
+use Ichiloto\Engine\Rendering\Presentation\SpriteSourceRect;
+use Ichiloto\Engine\Scenes\Battle\BattleConfig;
 use function Tests\Support\Rendering\writeTestPng;
 
 require_once __DIR__ . '/../Support/Rendering/GraphicalSpriteFixtures.php';
@@ -68,6 +84,132 @@ it('maps source and target stages to their own clocks, art and reduced-motion fr
   expect($plan->getCinematicStageFrame($plan->phases['reaction']['start']))->toBeNull()
     ->and($plan->getCinematicStageSegments($plan->phases['reaction']['start']))->toBe([]);
 })->with([false, true]);
+
+it('uses the resolved arena for stage art, holds and lighting with its original crop and restoration', function () {
+  writeTestPng($this->root . '/arena.png', 16, 16);
+  writeTestPng($this->root . '/woodland.png', 16, 16);
+  $data = makeBattleActionStageSource('source.png');
+  $data['stage']['arenaBackdrops'] = [
+    ['id' => 'opening', 'frame' => 1, 'source' => 'arena'],
+    ['id' => 'scenery', 'frame' => 4, 'source' => 'setting', 'assets' => ['outdoor' => 'woodland.png']],
+  ];
+  $data['stage']['arenaLightingTracks'] = ['body'];
+  $data['tracks'][] = [...$data['tracks'][0], 'id' => 'effect', 'asset' => 'target.png'];
+  $stage = $this->validator->compile('environment-stage', $data, forBattle: true);
+  $crop = new SpriteSourceRect(1, 2, 12, 13);
+  $width = 1350;
+  $height = 720;
+  $arena = new BattleArenaDefinition('Synthetic arena',
+    new CanvasImage('battle-arena', 'arena.png', new CanvasRectangle(0, 0, $width, $height), sourceRect: $crop),
+    setting: BattleArenaSetting::OUTDOOR, lighting: BattleArenaLighting::fromArray([
+      'ambient' => ['tint' => '#ffffff', 'intensity' => .6],
+      'key' => ['direction' => 225, 'color' => '#ff8040', 'strength' => .9],
+    ]));
+  $plan = new BattleCommandTimeline(new BattleTurnTimings(.1, .2, .1, .1, .1, .1, .1), source: $stage);
+  $actor = new Character('Synthetic actor', 1, new Stats());
+  $playback = new BattleCommandPlayback($plan, $actor, [$actor], BattlePoseRole::ATTACK,
+    static fn() => null, static fn() => null);
+  $party = new Party();
+  $party->addMember($actor);
+  $battle = new BattleConfig($party, new Troop('Synthetic', []));
+  $catalog = new BattlePresentationCatalog(['scene' => $arena], [], [],
+    ui: new BattleCanvasLayout($width, $height), defaultArena: 'scene');
+  $live = GraphicalBattlePresentation::prepare($battle, $catalog, $this->root);
+  $field = new class extends BattleFieldWindow {
+    public function __construct() {}
+    public function getSelectedBattlers(): array { return []; }
+    public function getFocusedBattlers(): array { return []; }
+    public function getQueuedBattlers(): array { return []; }
+  };
+  foreach ([1 => 'arena.png', 3 => 'arena.png', 4 => 'woodland.png', 6 => null] as $authored => $asset) {
+    $tick = $plan->getCommandFrameForAuthoredFrame('source', $authored);
+    $frame = $plan->getCinematicStageFrame($tick);
+    $segments = $plan->getCinematicStageSegments($tick);
+    $canvas = CinematicStagePresentation::compose($frame, $segments, $this->root, $width, $height, arena: $arena);
+    $resources = BattleEffectResources::collectCommandFrameResources($playback, $this->root, $tick, false, $arena);
+    $field->setCommandPlayback($playback->createPresentationSample($tick));
+    $liveCanvas = PresentationSession::runForSession(static fn(string $capability): bool => true,
+      fn() => $live->frame($field, reducedMotion: false));
+    if ($asset === null) {
+      expect($frame->active)->toBeFalse()->and($canvas->images)->toBeEmpty()->and($resources)->toBeEmpty();
+      expect($liveCanvas->images[0])->toBe($arena->background);
+      continue;
+    }
+    $held = array_find($resources, static fn($resource) => $resource->asset === $asset);
+    expect($canvas->images[0]->asset)->toBe($asset)
+      ->and($liveCanvas->images[0])->toEqual($canvas->images[0])
+      ->and($liveCanvas->groups)->toEqual($canvas->groups)
+      ->and($held->sourceRect)->toEqual($canvas->images[0]->sourceRect)
+      ->and(array_map(static fn($group) => $group->canvas->images[0]->asset, $canvas->groups))->toBe(['source.png', 'target.png'])
+      ->and($canvas->groups[1]->colorTransform)->toBeNull();
+    [$red, $green, $blue] = $canvas->groups[0]->colorTransform->transformRgb(1, 1, 1);
+    expect($red)->toEqualWithDelta(1.0, 1e-10)->and($green)->toBeLessThan($red)->and($blue)->toBeLessThan($green);
+    if ($authored < 4) { expect($canvas->images[0])->toBe($arena->background); }
+  }
+  $tick = $plan->getCommandFrameForAuthoredFrame('source', 4);
+  $reduced = $plan->getCinematicStageFrame($tick, true);
+  expect($reduced->getArenaBackdrop($arena, $this->root))->toBe($arena->background)
+    ->and(array_column(BattleEffectResources::collectCommandFrameResources($playback, $this->root, $tick, true, $arena), 'asset'))
+    ->toContain('arena.png')->not->toContain('woodland.png');
+});
+
+it('rejects arena-bound stages with bad family or track input and reports missing runtime arena data', function () {
+  $data = makeBattleActionStageSource('source.png');
+  $data['stage']['arenaBackdrops'] = [['id' => 'first', 'frame' => 1, 'source' => 'setting',
+    'assets' => ['desert' => 'target.png']]];
+  expect(fn() => $this->validator->compile('bad-family', $data, forBattle: true))
+    ->toThrow(InvalidArgumentException::class, 'outdoor, indoor or underground');
+  $data['stage']['arenaBackdrops'][0]['assets'] = ['outdoor' => 'target.png'];
+  $data['stage']['arenaLightingTracks'] = ['typo'];
+  expect(fn() => $this->validator->compile('bad-track', $data, forBattle: true))
+    ->toThrow(InvalidArgumentException::class, 'requires a stage image track');
+  $data['stage']['arenaLightingTracks'] = ['body'];
+  $stage = $this->validator->compile('needs-arena', $data, forBattle: true);
+  $plan = new BattleCommandTimeline(new BattleTurnTimings(.1, .2, .1, .1, .1, .1, .1), source: $stage);
+  $tick = $plan->getCommandFrameForAuthoredFrame('source', 1);
+  $frame = $plan->getCinematicStageFrame($tick);
+  expect(fn() => CinematicStagePresentation::compose($frame, [], $this->root, 640, 360))
+    ->toThrow(InvalidArgumentException::class, 'requires a resolved battle arena');
+});
+
+it('uses the same authored graphical stage-track rule for lighting references and compilation', function (
+  array $changes, bool $eligible
+) {
+  $data = makeBattleActionStageSource('source.png');
+  $data['tracks'][] = array_replace($data['tracks'][0], ['id' => 'candidate'], $changes);
+  if (($changes['anchor'] ?? null) === 'caster') { unset($data['tracks'][1]['placement']); }
+  $data['stage']['arenaLightingTracks'] = ['candidate'];
+  expect(EffectTimelineValidator::isStageImageTrack($data['tracks'][1]))->toBe($eligible);
+  $compile = fn() => $this->validator->compile('light-track', $data, forBattle: true);
+  if ($eligible) {
+    expect($compile()->defaults['stage']['arenaLightingTracks'])->toBe(['candidate']);
+  } else {
+    expect($compile)->toThrow(InvalidArgumentException::class, 'requires a stage image track: candidate');
+  }
+})->with([
+  'implicit presentation' => [[], true],
+  'explicit graphical' => [['presentation' => 'graphical'], true],
+  'explicit terminal' => [['presentation' => 'terminal'], false],
+  'attached caster' => [['anchor' => 'caster'], false],
+]);
+
+it('refuses arena-owned data at standalone stage admission before opening a session', function (array $arenaData) {
+  $data = makeBattleActionStageSource('source.png');
+  $standalone = $this->validator->compile('standalone', $data, forStage: true);
+  $session = new CinematicStageSession($standalone, $this->root, 1);
+  $session->advanceTo(.3);
+  expect(array_column($session->getCanvas(640, 360)->images, 'asset'))->toBe(['source.png']);
+
+  $data['stage'] += $arenaData;
+  $battle = $this->validator->compile('battle-bound', $data, forBattle: true, forSummon: true);
+  expect(fn() => $this->validator->compile('standalone', $data, forStage: true))
+    ->toThrow(InvalidArgumentException::class, 'require a battle stage')
+    ->and(fn() => new CinematicStageSession($battle, $this->root, 1))
+    ->toThrow(InvalidArgumentException::class, 'require a battle stage');
+})->with([
+  'live arena backdrop' => [['arenaBackdrops' => [['id' => 'opening', 'frame' => 1, 'source' => 'arena']]]],
+  'lighting only' => [['arenaLightingTracks' => ['body']]],
+]);
 
 it('refuses spaced results hidden by a stage with frame or cue impact timing', function (array $timing) {
   $data = makeBattleActionStageSource('source.png');

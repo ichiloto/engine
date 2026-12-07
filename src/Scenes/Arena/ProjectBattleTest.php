@@ -16,7 +16,7 @@ use Ichiloto\Engine\Battle\EncounterAdvantage;
  * Data/system.php naming the troop to preselect, the party
  * ({@see BattleTestSetup}), its arena and its items. These are test
  * settings: normal play never reads them and saves never hold them. With no
- * party the test uses the starting party with this preset's arena, items,
+ * party the test uses the starting party with this preset's arena, terrain, items,
  * opening and frontline limit. A malformed member list is refused.
  */
 final readonly class ProjectBattleTest
@@ -29,6 +29,7 @@ final readonly class ProjectBattleTest
    * @param BattleTestSetup|null $setup The party and arena; null for the starting party.
    * @param string|null $arena The arena when no party is set (a setup carries its own).
    * @param list<BattleTestItem>|null $inventory The items when no party is set (a setup carries its own); null for the default stock.
+   * @param string|null $terrain The terrain when no party is set (a setup carries its own).
    */
   public function __construct(
     public ?string $troop = null,
@@ -37,14 +38,17 @@ final readonly class ProjectBattleTest
     public ?array $inventory = null,
     public ?EncounterAdvantage $firstStrike = null,
     public ?int $configuredBattleSize = null,
+    public ?string $terrain = null,
   ) {
     if ($troop !== null && trim($troop) === '') {
       throw new InvalidArgumentException('A battle test troop is named, or left out.');
     }
-    if ($setup !== null && ($arena !== null || $inventory !== null || $firstStrike !== null || $configuredBattleSize !== null)) {
-      throw new InvalidArgumentException('A battle test party carries its own arena, items, opening and frontline limit.');
+    if ($setup !== null && ($arena !== null || $inventory !== null || $firstStrike !== null || $configuredBattleSize !== null
+      || $terrain !== null)) {
+      throw new InvalidArgumentException('A battle test party carries its own arena, terrain, items, opening and frontline limit.');
     }
     BattleTestSetup::validateConfiguredBattleSize($configuredBattleSize);
+    BattleTestSetup::validateTerrain($terrain);
     if ($inventory !== null) {
       BattleTestItem::requireUnique($inventory);
     }
@@ -52,7 +56,7 @@ final readonly class ProjectBattleTest
 
   /**
    * The entry as Data/system.php writes it: optional `troop`, `members` (as
-   * {@see BattleTestSetup::fromArray()}), `arena`, `battleSize`, `inventory` and
+   * {@see BattleTestSetup::fromArray()}), `arena`, `terrain`, `battleSize`, `inventory` and
    * `firstStrike`. Anything
    * else is refused, never ignored.
    *
@@ -81,7 +85,8 @@ final readonly class ProjectBattleTest
     return new self($troop, null, $arena,
       array_key_exists('inventory', $data) ? BattleTestItem::listFromArray($data['inventory']) : null,
       array_key_exists('firstStrike', $data) ? EncounterAdvantage::fromSetting($data['firstStrike']) : null,
-      BattleTestSetup::validateConfiguredBattleSize($data['battleSize'] ?? null));
+      BattleTestSetup::validateConfiguredBattleSize($data['battleSize'] ?? null),
+      BattleTestSetup::validateTerrain($data['terrain'] ?? null));
   }
 
   /**
@@ -119,6 +124,7 @@ final readonly class ProjectBattleTest
       ...($this->configuredBattleSize === null ? [] : ['battleSize' => $this->configuredBattleSize]),
       ...($this->firstStrike === null ? [] : ['firstStrike' => $this->firstStrike->value]),
       ...($this->arena === null ? [] : ['arena' => $this->arena]),
+      ...($this->terrain === null ? [] : ['terrain' => $this->terrain]),
       ...($this->inventory === null ? [] : ['inventory' => array_map(static fn(BattleTestItem $item): array => $item->toArray(), $this->inventory)]),
     ];
   }
@@ -153,6 +159,6 @@ final readonly class ProjectBattleTest
     return ($startingParty === null
       ? BattleTestSetup::getFromStartingParty($actors, $this->configuredBattleSize ?? $battleSize, $assetRoot, $items)
       : BattleTestSetup::getFromPartyReferences($actors, $startingParty, $this->getBattleSize($battleSize), $assetRoot, $items))
-      ->withArena($this->arena)->withInventory($this->inventory)->withFirstStrike($this->firstStrike);
+      ->withArena($this->arena)->withTerrain($this->terrain)->withInventory($this->inventory)->withFirstStrike($this->firstStrike);
   }
 }

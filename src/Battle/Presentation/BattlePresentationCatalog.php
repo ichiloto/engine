@@ -94,12 +94,18 @@ final readonly class BattlePresentationCatalog
    */
   public function getArenaFor(BattleConfig $battle): ?BattleArenaDefinition
   {
-    $key = array_key_exists(self::ARENA_SETTING, $battle->settings) ? $battle->settings[self::ARENA_SETTING] : $this->defaultArena;
-    if ($key === null && !array_key_exists(self::ARENA_SETTING, $battle->settings)) { return null; }
+    return $this->getArenaForSettings($battle->settings);
+  }
+
+  /** Resolves the same graphical arena for battle hosts and read-only previews of their settings. */
+  public function getArenaForSettings(array $settings): ?BattleArenaDefinition
+  {
+    $key = array_key_exists(self::ARENA_SETTING, $settings) ? $settings[self::ARENA_SETTING] : $this->defaultArena;
+    if ($key === null && !array_key_exists(self::ARENA_SETTING, $settings)) { return null; }
     if (!is_string($key)) {
       throw new InvalidArgumentException('battleArena must be a string arena key.');
     }
-    $terrain = $battle->settings[self::TERRAIN_SETTING] ?? null;
+    $terrain = $settings[self::TERRAIN_SETTING] ?? null;
     if ($terrain !== null && (!is_string($terrain) || preg_match(TerrainKind::ENCOUNTER_PATTERN, $terrain) !== 1)) {
       throw new InvalidArgumentException('battleTerrain must be an encounter terrain id.');
     }

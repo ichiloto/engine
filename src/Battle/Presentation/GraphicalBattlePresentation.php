@@ -812,8 +812,11 @@ final class GraphicalBattlePresentation
       ? $playback->plan->getCinematicStageFrame($playback->session->currentFrame, $reducedMotion) : null;
     $stageCanvas = $stageFrame === null ? null : CinematicStagePresentation::compose($stageFrame,
       $playback->plan->getCinematicStageSegments($playback->session->currentFrame, $reducedMotion), $this->assetRoot, $this->layout->width, $this->layout->height,
-      $imageFlips, $compositing, $recordStageEffect, retainSourceAtViewport: $imageRotation && $imageClips);
-    if ($stageCanvas !== null) { $stageCanvas = $this->applyFieldColor($stageCanvas, $owners); }
+      $imageFlips, $compositing, $recordStageEffect, retainSourceAtViewport: $imageRotation && $imageClips, arena: $this->arena);
+    if ($stageCanvas !== null) {
+      if ($stageCanvas->groups !== []) { self::requireColourGroups('stage lighting'); }
+      $stageCanvas = $this->applyFieldColor($stageCanvas, $owners);
+    }
     if ($stageFrame?->active) {
       // The cutscene owns the battlefield, while the action callout remains screen-space UI.
       // Reuse the same HUD/message composition and stack it above even a cinematic cover.
@@ -1123,12 +1126,7 @@ final class GraphicalBattlePresentation
     if ($owners === null) { return $canvas; }
     $result = BattleFieldColorComposition::compose($canvas, $owners);
     if ($result !== $canvas) {
-      foreach ([RendererSessionConfig::CANVAS_GROUPS, RendererSessionConfig::CANVAS_GROUP_COLOR,
-        RendererSessionConfig::CANVAS_REGION_BUDGET] as $capability) {
-        if (!\Ichiloto\Engine\Rendering\Presentation\PresentationSession::supportsCapability($capability)) {
-          throw new RuntimeException('Renderer cannot apply authored field colour: ' . $capability);
-        }
-      }
+      self::requireColourGroups('authored field colour');
       $paths = array_any(\Ichiloto\Engine\Rendering\Presentation\Canvas\CanvasFrameBudget::getCanvases([$result]),
         static fn(PresentationCanvas $local): bool => array_any($local->indicators,
           static fn(CanvasIndicator $indicator): bool => $indicator->imagePath !== null));
@@ -1138,6 +1136,16 @@ final class GraphicalBattlePresentation
       }
     }
     return $result;
+  }
+
+  private static function requireColourGroups(string $feature): void
+  {
+    foreach ([RendererSessionConfig::CANVAS_GROUPS, RendererSessionConfig::CANVAS_GROUP_COLOR,
+      RendererSessionConfig::CANVAS_REGION_BUDGET] as $capability) {
+      if (!\Ichiloto\Engine\Rendering\Presentation\PresentationSession::supportsCapability($capability)) {
+        throw new RuntimeException("Renderer cannot apply {$feature}: {$capability}");
+      }
+    }
   }
 
   /** Insert each attached image into the existing ground order at its subject's draw position. */

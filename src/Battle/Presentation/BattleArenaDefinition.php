@@ -15,7 +15,8 @@ use InvalidArgumentException;
  * may stand: the band of ground ({@see BattleGround}) and the land and
  * water footing within it ({@see BattleFooting}), so any formation stands on
  * any arena; and how its light falls on battlers' contact shadows
- * ({@see BattleShadowLight}).
+ * ({@see BattleShadowLight}). Its setting and scene lighting describe the
+ * encounter's graphical environment independently of contact shadows.
  *
  * An arena may stand for a whole region and name, for each encounter terrain
  * a battle there can start on (`woodland`, `desert`, ...), the arena drawn
@@ -35,6 +36,8 @@ final readonly class BattleArenaDefinition
     public BattleFooting $footing = new BattleFooting(),
     public ?BattleShadowLight $shadowLight = null,
     public array $variants = [],
+    public ?BattleArenaSetting $setting = null,
+    public ?BattleArenaLighting $lighting = null,
   ) {
     if (trim($name) === '' || preg_match('/\p{Cc}/u', $name) !== 0) {
       throw new InvalidArgumentException('Battle arena display name must be nonempty text without control characters.');

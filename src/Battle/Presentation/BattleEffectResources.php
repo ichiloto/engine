@@ -111,25 +111,31 @@ final class BattleEffectResources
    * @return array<string, AssetHoldResource>
    */
   public static function collectCommandFrameResources(BattleCommandPlayback $playback, string $assetRoot,
-    int $frame, bool $reducedMotion): array
+    int $frame, bool $reducedMotion, ?BattleArenaDefinition $arena = null): array
   {
-    return self::collectSampleResources($playback->createPresentationSample($frame), $assetRoot, $reducedMotion);
+    return self::collectSampleResources($playback->createPresentationSample($frame), $assetRoot, $reducedMotion, $arena);
   }
 
   /** @return array<string, AssetHoldResource> */
   public static function collectCommandResourcesAt(BattleCommandPlayback $playback, string $assetRoot,
-    float $seconds, bool $reducedMotion): array
+    float $seconds, bool $reducedMotion, ?BattleArenaDefinition $arena = null): array
   {
-    return self::collectSampleResources($playback->createPresentationSampleAt($seconds), $assetRoot, $reducedMotion);
+    return self::collectSampleResources($playback->createPresentationSampleAt($seconds), $assetRoot, $reducedMotion, $arena);
   }
 
   /** @return array<string, AssetHoldResource> */
-  private static function collectSampleResources(BattleCommandPlayback $sample, string $assetRoot, bool $reducedMotion): array
+  private static function collectSampleResources(BattleCommandPlayback $sample, string $assetRoot, bool $reducedMotion,
+    ?BattleArenaDefinition $arena): array
   {
     if ($sample->isCompleted) { return []; }
     $frame = $sample->session->currentFrame;
     $resources = self::collectSegments($sample->getActiveSegments($reducedMotion), $assetRoot, false);
     $stage = $sample->plan->getCinematicStageFrame($frame, $reducedMotion);
+    $backdrop = $stage?->getArenaBackdrop($arena, $assetRoot);
+    if ($backdrop !== null) {
+      $resource = AssetHoldResource::fromCanvasImage($backdrop);
+      $resources[$resource->getKey()] = $resource;
+    }
     if ($stage?->drawsContent) {
       $segments = array_values(array_filter($sample->plan->getCinematicStageSegments($frame, $reducedMotion),
         static fn(array $segment): bool => $segment['startFrame'] <= $stage->contentFrame && $stage->contentFrame <= $segment['endFrame']));

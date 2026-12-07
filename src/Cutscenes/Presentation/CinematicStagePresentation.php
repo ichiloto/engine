@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace Ichiloto\Engine\Cutscenes\Presentation;
 
+use Ichiloto\Engine\Battle\Presentation\BattleArenaDefinition;
 use Ichiloto\Engine\Rendering\Presentation\Canvas\CanvasComposite;
 use Ichiloto\Engine\Rendering\Presentation\Canvas\CanvasCompositeOperation;
+use Ichiloto\Engine\Rendering\Presentation\Canvas\CanvasGroup;
 use Ichiloto\Engine\Rendering\Presentation\Canvas\CanvasImage;
 use Ichiloto\Engine\Rendering\Presentation\Canvas\CanvasImageFit;
 use Ichiloto\Engine\Rendering\Presentation\Canvas\CanvasRectangle;
@@ -19,19 +21,35 @@ final class CinematicStagePresentation
   /** @param ?\Closure(object, ?string): void $recordSource */
   public static function compose(CinematicStageFrame $frame, array $segments, string $assetRoot,
     int $width, int $height, bool $imageFlips = true, bool $compositing = true, ?\Closure $recordSource = null,
-    bool $retainSourceAtViewport = true): PresentationCanvas
+    bool $retainSourceAtViewport = true, ?BattleArenaDefinition $arena = null): PresentationCanvas
   {
-    $images = $composites = [];
-    $hasBackground = $frame->active && $frame->stage->data['background'] !== null;
+    $images = $composites = $groups = $paintedBounds = [];
+    $backdrop = $frame->getArenaBackdrop($arena, $assetRoot);
+    $isLiveBackdrop = $backdrop !== null && $backdrop === $arena?->background;
+    $hasBackground = $frame->active && $frame->stage->data['background'] !== null && !$isLiveBackdrop;
     if (!$compositing && ($hasBackground || $frame->cover['opacity'] > 0)) {
       throw new InvalidArgumentException('Renderer cannot draw the cinematic stage cover/background.');
     }
     if ($hasBackground) {
       $composites[] = self::createFill('cinematic-stage-background', $width, $height,
-        $frame->stage->data['background'], PresentationLayerPolicy::CINEMATIC - 501, 1);
+        $frame->stage->data['background'], PresentationLayerPolicy::CINEMATIC - ($backdrop === null ? 501 : 502), 1);
       $recordSource?->__invoke($composites[array_key_last($composites)], null);
     }
+    if ($backdrop !== null) {
+      $image = $isLiveBackdrop ? $backdrop : self::placeFamilyBackdrop($backdrop, $frame, $width, $height, $retainSourceAtViewport);
+      if ($image !== null) {
+        $images[] = $image;
+        $paintedBounds[] = $image->getPaintBounds();
+        $recordSource?->__invoke($image, null);
+      }
+    }
     if ($frame->drawsContent) {
+      $litTracks = $frame->stage->data['arenaLightingTracks'] ?? [];
+      $light = $litTracks === [] ? null : ($arena?->lighting
+        ?? throw new InvalidArgumentException('The resolved battle arena requires authored scene lighting for this stage.'))->getActorColorTransform();
+      if ($light !== null && !$compositing) {
+        throw new InvalidArgumentException('Renderer cannot compose the stage lighting groups.');
+      }
       foreach ($segments as $segment) {
         if ($segment['layer'] !== 'image' || $segment['startFrame'] > $frame->contentFrame
           || $segment['endFrame'] < $frame->contentFrame) { continue; }
@@ -64,8 +82,17 @@ final class CinematicStagePresentation
               $rectangle['width'], $rectangle['height'], $width, $height, $layer, $crop, $flipX, $flipY, $data['opacity']);
           }
           if ($image !== null) {
-            $images[] = $image;
-            $recordSource?->__invoke($image, $command['trackId']);
+            $paintedBounds[] = $image->getPaintBounds();
+            if ($light !== null) {
+              // Keep equally layered images in the authored order, whether they receive light or not.
+              $group = new CanvasGroup($id . '-arena-light', 0, 0, new PresentationCanvas($width, $height, [$image]),
+                $layer, colorTransform: in_array($command['trackId'], $litTracks, true) ? $light : null);
+              $groups[] = $group;
+              $recordSource?->__invoke($group, $command['trackId']);
+            } else {
+              $images[] = $image;
+              $recordSource?->__invoke($image, $command['trackId']);
+            }
           }
         }
       }
@@ -79,7 +106,25 @@ final class CinematicStagePresentation
       protectedAreas: $hasBackground || $frame->cover['opacity'] > 0
         ? [new CanvasRectangle(0, 0, $width, $height)]
         // An image protects what it paints: a source retained behind the viewport clip paints only its visible part.
-        : array_map(static fn(CanvasImage $image): CanvasRectangle => $image->getPaintBounds(), $images));
+        : $paintedBounds, groups: $groups);
+  }
+
+  /** Family scenery shares the stage camera and its authored canvas coordinates. */
+  private static function placeFamilyBackdrop(CanvasImage $source, CinematicStageFrame $frame,
+    int $width, int $height, bool $retainSourceAtViewport): ?CanvasImage
+  {
+    $stageWidth = $source->destination->width;
+    $stageHeight = $source->destination->height;
+    $rectangle = $frame->getImagePlacement([
+      'position' => ['x' => $stageWidth / 2, 'y' => $stageHeight / 2],
+      'size' => ['width' => $stageWidth, 'height' => $stageHeight],
+    ], ['x' => .5, 'y' => .5], ['x' => 0, 'y' => 0], $width, $height);
+    if (!$retainSourceAtViewport) {
+      return CanvasImage::createClipped($source->id, $source->asset, $rectangle['x'], $rectangle['y'],
+        $rectangle['width'], $rectangle['height'], $width, $height, $source->layer, $source->sourceRect);
+    }
+    return new CanvasImage($source->id, $source->asset, new CanvasRectangle(...$rectangle, allowOutsideCanvas: true),
+      $source->layer, $source->sourceRect)->clipToViewport($width, $height);
   }
 
   /** A one-pixel solid surface avoids allocating a viewport-sized temporary raster. */

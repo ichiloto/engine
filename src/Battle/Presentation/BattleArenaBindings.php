@@ -51,11 +51,13 @@ final readonly class BattleArenaBindings
   public const string FILE = 'Data/Presentation/arenas.php';
 
   private const array TOP_KEYS = ['default', 'arenas'];
-  private const array ARENA_KEYS = ['name', 'background', 'ground', 'footing', 'shadow', 'variants'];
+  private const array ARENA_KEYS = ['name', 'background', 'ground', 'footing', 'shadow', 'variants', 'setting', 'lighting'];
   private const array BACKGROUND_KEYS = ['image', 'source'];
   private const array SOURCE_KEYS = ['x', 'y', 'width', 'height'];
 
-  /** @param array<string, array{name: string, image: string, source: ?SpriteSourceRect, ground: ?BattleGround, footing: BattleFooting, shadow: ?BattleShadowLight, variants: array<string, string>}> $arenas */
+  /** @param array<string, array{name: string, image: string, source: ?SpriteSourceRect, ground: ?BattleGround,
+   * footing: BattleFooting, shadow: ?BattleShadowLight, variants: array<string, string>, setting: ?BattleArenaSetting,
+   * lighting: ?BattleArenaLighting}> $arenas */
   private function __construct(
     public array $arenas,
     public ?string $defaultArena,
@@ -123,10 +125,12 @@ final readonly class BattleArenaBindings
       }
       $ground = array_key_exists('ground', $entry) ? BattleGround::fromArray($entry['ground'], "{$where}.ground") : null;
       $footing = array_key_exists('footing', $entry) ? BattleFooting::fromArray($entry['footing'], "{$where}.footing") : new BattleFooting();
-      $light = array_key_exists('shadow', $entry) ? BattleShadowLight::fromArray($entry['shadow'], "{$where}.shadow") : null;
+      $shadow = array_key_exists('shadow', $entry) ? BattleShadowLight::fromArray($entry['shadow'], "{$where}.shadow") : null;
       $variants = array_key_exists('variants', $entry) ? self::readVariants($entry['variants'], "{$where}.variants") : [];
+      $setting = array_key_exists('setting', $entry) ? self::readSetting($entry['setting'], "{$where}.setting") : null;
+      $lighting = array_key_exists('lighting', $entry) ? BattleArenaLighting::fromArray($entry['lighting'], "{$where}.lighting") : null;
       $arenas[$id] = ['name' => $name, 'image' => $image, 'source' => $source, 'ground' => $ground, 'footing' => $footing,
-        'shadow' => $light, 'variants' => $variants];
+        'shadow' => $shadow, 'variants' => $variants, 'setting' => $setting, 'lighting' => $lighting];
     }
     $default = $data['default'] ?? null;
     if ($default !== null && (!is_string($default) || !isset($arenas[$default]))) {
@@ -147,9 +151,16 @@ final readonly class BattleArenaBindings
     foreach ($this->arenas as $id => $arena) {
       $definitions[$id] = new BattleArenaDefinition($arena['name'],
         new CanvasImage($id, $arena['image'], new CanvasRectangle(0, 0, $width, $height), sourceRect: $arena['source']),
-        ground: $arena['ground'], footing: $arena['footing'], shadowLight: $arena['shadow'], variants: $arena['variants']);
+        ground: $arena['ground'], footing: $arena['footing'], shadowLight: $arena['shadow'], variants: $arena['variants'],
+        setting: $arena['setting'], lighting: $arena['lighting']);
     }
     return $definitions;
+  }
+
+  private static function readSetting(mixed $value, string $where): BattleArenaSetting
+  {
+    $setting = is_string($value) ? BattleArenaSetting::tryFrom($value) : null;
+    return $setting ?? throw new InvalidArgumentException("{$where}: expected outdoor, indoor or underground.");
   }
 
   /** @return array<string, string> Encounter terrain => arena identity. */

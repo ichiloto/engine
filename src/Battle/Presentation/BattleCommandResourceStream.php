@@ -30,7 +30,8 @@ final class BattleCommandResourceStream
   public function __construct(private readonly BattleCommandPlayback $playback, AssetHoldLeases $leases,
     private readonly string $assetRoot, private readonly Closure $collectReturns,
     private readonly Closure $sharedRequests, private readonly Closure $prefersReducedMotion,
-    AssetHoldPrefetch $prefetch, float $startedAt, private readonly ?Closure $collectScaledField = null)
+    AssetHoldPrefetch $prefetch, float $startedAt, private readonly ?Closure $collectScaledField = null,
+    private readonly ?BattleArenaDefinition $arena = null)
   {
     $this->reducedMotion = $prefersReducedMotion();
     $this->returns = $collectReturns();
@@ -168,7 +169,8 @@ final class BattleCommandResourceStream
     $this->firstImages = [];
     $this->firstImageSeconds = 0;
     for ($frame = 0; $frame < $this->playback->session->totalFrames; $frame++) {
-      $images = BattleEffectResources::collectCommandFrameResources($this->playback, $this->assetRoot, $frame, $this->reducedMotion);
+      $images = BattleEffectResources::collectCommandFrameResources($this->playback, $this->assetRoot, $frame,
+        $this->reducedMotion, $this->arena);
       if ($images !== []) {
         $this->firstImages = $images;
         $this->firstImageSeconds = $this->playback->getElapsedSecondsAtFrame($frame);
@@ -192,7 +194,7 @@ final class BattleCommandResourceStream
     $scaledField = $this->lastScaledFrame !== null
       && $seconds < $this->playback->getElapsedSecondsAtFrame($this->lastScaledFrame + 1) ? $this->scaledField : [];
     return array_replace($this->returns, $scaledField,
-      BattleEffectResources::collectCommandResourcesAt($this->playback, $this->assetRoot, $sampleAt, $this->reducedMotion));
+      BattleEffectResources::collectCommandResourcesAt($this->playback, $this->assetRoot, $sampleAt, $this->reducedMotion, $this->arena));
   }
 
   public function release(): void { $this->window->release(); }
