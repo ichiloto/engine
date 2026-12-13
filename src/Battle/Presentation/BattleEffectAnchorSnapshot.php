@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Ichiloto\Engine\Battle\Presentation;
 
+use Ichiloto\Engine\Animations\Timelines\EffectGroundSpan;
+use Ichiloto\Engine\Animations\Timelines\EffectGroundSpanOrientation;
 use Ichiloto\Engine\Core\Vector2;
 use InvalidArgumentException;
 
@@ -22,6 +24,20 @@ final readonly class BattleEffectAnchorSnapshot
     }
     $this->casterGround = clone $casterGround;
     $this->casterPoints = array_map(static fn(Vector2 $point): Vector2 => clone $point, $casterPoints);
+  }
+
+  /** @return array{Vector2, Vector2} Captured endpoints in the authored projection, shared with preview. */
+  public function resolveGroundSpan(EffectGroundSpan $definition, ?int $recipient = null): array
+  {
+    $start = $this->getGroundSpanStart($definition->casterPoint);
+    $end = $this->getGroundSpanEndpoint($recipient);
+    if ($definition->orientation === EffectGroundSpanOrientation::HORIZONTAL) {
+      if ($end->x === $start->x) {
+        throw new InvalidArgumentException('A horizontal ground span requires distinct horizontal positions.');
+      }
+      $end->y = $start->y;
+    }
+    return [$start, $end];
   }
 
   public function getGroundSpanStart(?string $casterPoint): Vector2

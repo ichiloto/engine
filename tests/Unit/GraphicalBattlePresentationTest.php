@@ -5574,3 +5574,45 @@ it('uses the supplied project’s own appearance for a conceded enemy', function
     $previous === null ? ConfigStore::remove($key) : ConfigStore::put($key, $previous);
   }
 });
+
+it('sends a horizontal beam past the field edge without redirecting the selected hit', function (bool $reduced) {
+  [$battle, $catalog, $hero, $enemies] = graphicalBattleFixture();
+  $asset = 'graphical-canvas/synthetic-320x180.png';
+  $pose = new BattlerPose($asset, attachmentPoints: [
+    ['cell' => 0, 'name' => 'launch', 'point' => ['x' => .5, 'y' => .2]],
+  ]);
+  $catalog = new BattlePresentationCatalog($catalog->arenas, $catalog->actors, $catalog->enemies,
+    ui: $catalog->ui, defaultArena: $catalog->defaultArena, actorPoses: ['Hero' => new BattlePoseSet(['attack' => $pose])]);
+  $source = ['fps' => 10, 'lengthFrames' => 10, 'restFrame' => 8, 'tracks' => [[
+    'id' => 'ray', 'type' => 'image', 'asset' => $asset, 'anchor' => 'caster',
+    'attachmentPoint' => 'launch', 'detachFrame' => 1, 'facing' => 'west',
+    'pivot' => ['x' => .9, 'y' => .5],
+    'flight' => ['mode' => 'beam', 'route' => 'horizontal-exit', 'tipX' => .1, 'arrivalFrame' => 8],
+    'keyframes' => [['frame' => 8, 'duration' => 2]],
+  ]], 'cues' => [['id' => 'hit', 'type' => 'applyEffect', 'frame' => 8]]];
+  $library = new EffectTimelineLibrary($this->root);
+  $plan = new BattleCommandTimeline(new BattleTurnTimings(.1, .1, .1, .1, .1, .1, .1),
+    target: $library->compile('level-ray', $source, true));
+  $view = GraphicalBattlePresentation::prepare($battle, $catalog, $this->root);
+  foreach ($enemies as $target) {
+    $hits = 0;
+    $playback = new BattleCommandPlayback($plan, $hero, [$target], BattlePoseRole::ATTACK,
+      static function () use (&$hits): void { $hits++; }, static fn() => null);
+    $view->bindCommandPosePoints($playback, $reduced, 0);
+    $playback->begin();
+    $playback->update(($plan->impactFrame - 1) / BattleCommandTimeline::FPS);
+    $point = $playback->getDetachedPosePoint('target-ray', $hero);
+    expect($playback->presentationFailure)->toBeNull()->and($hits)->toBe(0)
+      ->and($point['path']->getPositionAtProgress(1))->toEqual(new Vector2(-1, $point['point']->y))
+      ->and($point['fallback'] ?? null)->toBeNull();
+    $playback->update(1 / BattleCommandTimeline::FPS);
+    expect($hits)->toBe(1)->and($playback->targets)->toBe([$target]);
+    $playback->update($playback->getDurationSeconds());
+    expect($hits)->toBe(1);
+  }
+  foreach (['contact' => 'edge', 'fallback' => 'horizontal-exit'] as $field => $value) {
+    $invalid = $source;
+    $invalid['tracks'][0]['flight'][$field] = $value;
+    expect(fn() => $library->compile('bad-ray', $invalid, true))->toThrow(InvalidArgumentException::class);
+  }
+})->with([false, true]);

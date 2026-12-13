@@ -19,6 +19,15 @@ final class BattleStraightShot
 {
   private const int MAX_PIXEL_READS = 2_000_000;
 
+  /** Leave the arena at the captured height, independently of recipient art and hit order. */
+  public static function planHorizontalExit(Vector2 $origin, float $arenaWidth, EffectHorizontalFacing $facing): BattlePresentationPath
+  {
+    return new BattlePresentationPath([
+      [$origin->x, $origin->y],
+      [$facing === EffectHorizontalFacing::WEST ? -1.0 : $arenaWidth + 1.0, $origin->y],
+    ]);
+  }
+
   /**
    * Resolve the same route for gameplay presentation and authoring diagnostics.
    *
@@ -34,10 +43,7 @@ final class BattleStraightShot
     if ($fallback === null) { return null; }
 
     $path = match ($fallback) {
-      EffectStraightFlightFallback::HORIZONTAL_EXIT => new BattlePresentationPath([
-        [$origin->x, $origin->y],
-        [$exitFacing === EffectHorizontalFacing::WEST ? -1.0 : $arenaWidth + 1.0, $origin->y],
-      ]),
+      EffectStraightFlightFallback::HORIZONTAL_EXIT => self::planHorizontalExit($origin, $arenaWidth, $exitFacing),
     };
     $distance = array_map(static fn(CanvasRectangle $body): float => hypot(
       $body->x + $body->width / 2 - $origin->x,

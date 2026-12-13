@@ -673,6 +673,12 @@ pivot. The heading changes at the recipient waypoints. A held wake retains
 the heading of its sampled leg. A rotation at the viewport edge uses the
 full crop and a screen-space mask when `canvas_clip_opacity` is available.
 
+To send a shot straight across the screen, set `flight.route` to
+`horizontal-exit`. The effect leaves the arena at its release height, toward
+the selected side. Use target-anchored flashes and reactions to show who was
+hit. Selection order and damage timing stay with the command. Omit `contact`
+and `fallback` for this route. Both projectiles and beams support it.
+
 For a piercing shot, set `flight.route => 'straight'`. The release projects
 one ray through painted pixels in each selected recipient’s displayed crop,
 following the targeting order. Engine traces the current crop, mirror and clip
@@ -3160,6 +3166,9 @@ fields must use the same contract and source-preserving services.
 
 ### One captured Terminal glyph lane
 
+For a level Terminal streak, set `route` to `horizontal-exit` on the
+`glyph-lane` track. It extends along the release row to the arena edge.
+
 Battle-only `glyph-lane` draws one head and a tiled shaft across a selected group.
 It compiles only for Terminal presentation, requires fixed once playback and an
 explicit root `targetCaptureFrame`, and has no PNG, canvas, stage or graphical
@@ -3262,6 +3271,10 @@ independent contract.
 ### Ground-span authoring contract and direction
 
 EffectGroundSpan::exportContract owns field names, required track values, conflicting fields, source orientation options and the selected-placement inspection API. Authoring tools read this export. Ownership failures identify the exact conflicting or required field before generic image validation.
+
+To keep a ground trail level, set `groundSpan.orientation` to `horizontal`.
+It uses the start height and the horizontal extent of the captured target.
+The endpoints need distinct horizontal positions.
 
 An omitted orientation retains the qualified rigid rotation. Explicit groundSpan.orientation = upright permits a horizontal source reflection and chooses the rigid projection whose source-cell top points upward. Source rear and tip still land exactly on the two captured anchors under one uniform scale. Authored vertical flips remain explicit. The complete source image is never deformed. If neither allowed rigid orientation can put the source top above its bottom, inspection reports the incompatible geometry; no fallback changes the art or endpoints. createProjection returns geometry and effective flips together; compose consumes both.
 

@@ -36,7 +36,7 @@ final class EffectGroundSpan
     $orientation = null;
     if (array_key_exists(self::ORIENTATION_FIELD, $source)) {
       $orientation = is_string($source[self::ORIENTATION_FIELD]) ? EffectGroundSpanOrientation::tryFrom($source[self::ORIENTATION_FIELD]) : null;
-      if ($orientation === null) { throw new InvalidArgumentException('groundSpan.orientation must be rigid or upright.'); }
+      if ($orientation === null) { throw new InvalidArgumentException('groundSpan.orientation must be rigid, upright or horizontal.'); }
     }
     $casterPoint = null;
     if (array_key_exists(self::CASTER_POINT_FIELD, $source)) {

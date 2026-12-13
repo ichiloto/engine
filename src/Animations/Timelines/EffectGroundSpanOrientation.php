@@ -9,4 +9,5 @@ enum EffectGroundSpanOrientation: string
 {
   case RIGID = 'rigid';
   case UPRIGHT = 'upright';
+  case HORIZONTAL = 'horizontal';
 }

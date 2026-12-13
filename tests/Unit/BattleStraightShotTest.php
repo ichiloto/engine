@@ -122,3 +122,12 @@ it('uses a horizontal exit only for valid artwork with no common ray', function 
     ->and($plan([$far, $equal, $near], $policy)['targetOrder'])->toBe([1, 2, 0])
     ->and(fn() => $plan([$near, $missing], $policy))->toThrow(RuntimeException::class);
 })->with([true, false]);
+
+it('keeps a horizontal exit at release height for either facing', function (bool $east) {
+  $origin = new Vector2($east ? 11.5 : 100.25, 37.5);
+  $path = BattleStraightShot::planHorizontalExit($origin, 120, $east ? EffectHorizontalFacing::EAST : EffectHorizontalFacing::WEST);
+  expect($path->getPositionAtProgress(0)->x)->toEqual($origin->x)
+    ->and($path->getPositionAtProgress(0.5)->y)->toEqual($origin->y)
+    ->and($path->getPositionAtProgress(1)->y)->toEqual($origin->y)
+    ->and($path->getPositionAtProgress(1)->x)->toEqual($east ? 121.0 : -1.0);
+})->with([false, true]);

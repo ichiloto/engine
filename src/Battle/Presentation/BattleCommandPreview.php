@@ -127,13 +127,19 @@ final class BattleCommandPreview
         foreach ($segment['drawCommands'] as $command) {
           $span = $command['payload'][EffectGroundSpan::FIELD] ?? null;
           if ($span === null) { continue; }
-          $snapshot->getGroundSpanStart(EffectGroundSpan::fromArray($span)->casterPoint);
-          $anchors[$command['payload']['anchor']] = true;
+          $anchor = $command['payload']['anchor'];
+          $definition = EffectGroundSpan::fromArray($span);
+          $key = [$anchor, $definition->casterPoint, $definition->orientation];
+          if (in_array($key, $anchors, true)) { continue; }
+          $anchors[] = $key;
+          if ($anchor === 'target-group') {
+            $snapshot->resolveGroundSpan($definition);
+          } else {
+            foreach (array_keys($snapshot->targets->grounds) as $recipient) {
+              $snapshot->resolveGroundSpan($definition, $recipient);
+            }
+          }
         }
-      }
-      if (isset($anchors['target-group'])) { $snapshot->getGroundSpanEndpoint(); }
-      if (isset($anchors['target'])) {
-        foreach (array_keys($snapshot->targets->grounds) as $recipient) { $snapshot->getGroundSpanEndpoint($recipient); }
       }
       return [];
     } catch (\Throwable $error) { return [$error->getMessage()]; }

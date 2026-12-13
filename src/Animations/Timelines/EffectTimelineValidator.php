@@ -319,7 +319,7 @@ final class EffectTimelineValidator
       }
       if (isset($flight) && array_key_exists('tipX', $flight)) {
         $tip = $flight['tipX'];
-        if (($flight['route'] ?? null) !== EffectFlightRoute::STRAIGHT->value || !isset($track['facing'])
+        if (!in_array($flight['route'] ?? null, [EffectFlightRoute::STRAIGHT->value, EffectFlightRoute::HORIZONTAL_EXIT->value], true) || !isset($track['facing'])
           || (!is_int($tip) && !is_float($tip)) || !is_finite((float)$tip) || $tip < 0 || $tip > 1) {
           throw new InvalidArgumentException("Effect {$id} flight tipX requires a directional straight flight and a normalized source point.");
         }
@@ -676,7 +676,7 @@ final class EffectTimelineValidator
       $pivot = $track['pivot']['x'] ?? .5;
       $tip = $flight['tipX'] ?? null;
       $facing = $track['facing'] ?? null;
-      if ($track['type'] !== 'image' || ($flight['route'] ?? null) !== EffectFlightRoute::STRAIGHT->value
+      if ($track['type'] !== 'image' || !in_array($flight['route'] ?? null, [EffectFlightRoute::STRAIGHT->value, EffectFlightRoute::HORIZONTAL_EXIT->value], true)
         || !in_array($facing, ['east', 'west'], true) || $hasRange || array_key_exists('holdFrame', $flight)
         || (!is_int($pivot) && !is_float($pivot)) || !is_finite((float)$pivot)
         || (!is_int($tip) && !is_float($tip)) || !is_finite((float)$tip) || $tip < 0 || $tip > 1

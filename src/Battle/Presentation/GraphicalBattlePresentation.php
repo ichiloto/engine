@@ -1497,18 +1497,22 @@ final class GraphicalBattlePresentation
           'opponentsFacing' => BattleEffectDirection::getOpponentsFacing($id, $facingGrounds, $facingSides)];
         if ($route !== null) {
           if ($sample->targets === []) { throw new RuntimeException('Battle projectile has no selected recipients.'); }
-          if ($route === EffectFlightRoute::STRAIGHT->value) {
+          if ($route === EffectFlightRoute::STRAIGHT->value || $route === EffectFlightRoute::HORIZONTAL_EXIT->value) {
+            // The selected physical ground extent owns the exit heading. Neither
+            // party identity nor an overhanging release image defines that direction.
+            $exitFacing = BattleEffectDirection::getFacingToward($projected['ground']->x,
+              array_map(static fn($target): float => $geometry[spl_object_id($target)]['ground']->x,
+                array_filter($sample->targets, static fn($target): bool => $target !== $subject)),
+              $points[$id]['opponentsFacing'] ?? throw new RuntimeException('Captured effect subject lost its facing ground.'));
+            if ($route === EffectFlightRoute::HORIZONTAL_EXIT->value) {
+              $points[$id]['path'] = BattleStraightShot::planHorizontalExit($point, $this->layout->width, $exitFacing);
+              continue;
+            }
             $targets = array_map(static fn($target): CanvasImage => $geometry[spl_object_id($target)]['image'], $sample->targets);
             $contactMode = $contact === null ? EffectFlightContact::EDGE : EffectFlightContact::from($contact);
             $fallbackPolicy = $fallback === null ? null : EffectStraightFlightFallback::from($fallback);
             $key = $id . ':' . $name . ':' . $contactMode->value . ':' . $fallback;
             if (!array_key_exists($key, $straightShots)) {
-              // The selected physical ground extent owns the exit heading. Neither
-              // party identity nor an overhanging release image defines that direction.
-              $exitFacing = BattleEffectDirection::getFacingToward($projected['ground']->x,
-                array_map(static fn($target): float => $geometry[spl_object_id($target)]['ground']->x,
-                  array_filter($sample->targets, static fn($target): bool => $target !== $subject)),
-                $points[$id]['opponentsFacing'] ?? throw new RuntimeException('Captured effect subject lost its facing ground.'));
               $straightShots[$key] = BattleStraightShot::planRoute($point, $targets, $this->assetRoot, $this->layout->width,
                 $exitFacing, $contactMode, $fallbackPolicy);
             }

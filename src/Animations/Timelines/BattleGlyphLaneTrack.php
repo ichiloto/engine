@@ -13,7 +13,10 @@ final class BattleGlyphLaneTrack
 {
   public static function compile(array $track, int $length, string $playback, EffectCadence $cadence, mixed $captureFrame): array
   {
-    self::validateFields($track, ['id', 'type', 'facing', 'keyframes'], ['presentation']);
+    self::validateFields($track, ['id', 'type', 'facing', 'keyframes'], ['presentation', 'route']);
+    if (array_key_exists('route', $track) && $track['route'] !== EffectFlightRoute::HORIZONTAL_EXIT->value) {
+      throw new InvalidArgumentException('A glyph lane route must be horizontal-exit when supplied.');
+    }
     $facing = is_string($track['facing']) ? EffectHorizontalFacing::tryFrom($track['facing']) : null;
     if ($facing === null || $playback !== 'once' || $cadence !== EffectCadence::FIXED
       || !is_int($captureFrame) || $captureFrame < 0 || $captureFrame >= $length) {
@@ -48,7 +51,7 @@ final class BattleGlyphLaneTrack
       $keys[] = ['frame' => $at, 'duration' => $duration, 'visible' => $visible,
         ...($color === null ? [] : ['color' => $color]),
         'payload' => ['head' => $head, 'shaft' => $shaft, ...($reach === null ? [] : ['reach' => (float)$reach]), 'facing' => $facing->value,
-          'anchor' => 'target-group']];
+          ...array_intersect_key($track, ['route' => true]), 'anchor' => 'target-group']];
       $end = $at + $duration;
     }
     return ['id' => $track['id'], 'type' => 'glyph-lane', 'presentation' => 'terminal', 'keyframes' => $keys];
