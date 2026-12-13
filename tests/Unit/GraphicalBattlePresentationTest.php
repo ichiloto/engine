@@ -54,6 +54,7 @@ use Ichiloto\Engine\Util\Debug;
 use Ichiloto\Engine\IO\InputManager;
 use Ichiloto\Engine\Rendering\Runtime\RendererRuntime;
 use Ichiloto\Engine\Rendering\Runtime\RendererRuntimeConfig;
+use Ichiloto\Engine\Rendering\Assets\AssetHoldFeedback;
 use Ichiloto\Engine\Rendering\Transport\RendererEvent;
 use Ichiloto\Engine\Rendering\Transport\RendererProcessConfig;
 use Ichiloto\Engine\Rendering\Transport\RendererSessionConfig;
@@ -69,6 +70,17 @@ require_once __DIR__ . '/../Support/Rendering/GraphicalSpriteFixtures.php';
 function graphicalCombatantImage(\Ichiloto\Engine\Rendering\Presentation\Canvas\PresentationCanvas $frame, object $battler): ?CanvasImage
 {
   return array_find($frame->images, static fn($image): bool => $image->id === 'combatant-' . spl_object_id($battler));
+}
+
+/** A writable copy for tests that add or replace battle artwork. */
+function createBattleArtworkRoot(string $sourceRoot): string
+{
+  $root = createTestDirectory('battle-artwork');
+  mkdir($root . '/graphical-canvas', recursive: true);
+  foreach (['synthetic-143x181.png', 'synthetic-320x180.png'] as $file) {
+    copy($sourceRoot . '/graphical-canvas/' . $file, $root . '/graphical-canvas/' . $file);
+  }
+  return $root;
 }
 
 function graphicalBattleFixture(bool $skinned = false, bool $directionalCursor = false, float $partyDepth = 1.0): array
@@ -159,6 +171,61 @@ it('holds a bounded sampling size for every idle cell that can draw during field
   }
   expect($playback->elapsedSeconds)->toBe(0.0)
     ->and($presentation->collectScaledFieldResources($playback, [], 0, true, false))->toBe([]);
+});
+
+it('prepares every idle cell for each distinct light treatment across repeated zoom samples', function () {
+  [$battle, $catalog, $hero, $enemies] = graphicalBattleFixture();
+  $pose = new BattlerPose('test-sprite.png', columns: 2, frames: [0, 1], restFrame: 1);
+  $catalog = new BattlePresentationCatalog($catalog->arenas, $catalog->actors, $catalog->enemies,
+    actorPoses: ['Hero' => new BattlePoseSet(['idle' => $pose])], ui: $catalog->ui, defaultArena: 'arena.test');
+  $presentation = GraphicalBattlePresentation::prepare($battle, $catalog, $this->root);
+  $effect = new \Ichiloto\Engine\Animations\Timelines\CompiledEffectTimeline('light', '', fps: 24,
+    playbackSegments: [['startFrame' => 2, 'endFrame' => 3, 'layer' => 'tone', 'presentation' => 'graphical',
+      'drawCommands' => [['trackId' => 'shade', 'payload' => ['anchor' => 'caster', 'brightness' => .5]]]]],
+    defaults: ['lengthFrames' => 5, 'restFrame' => 0]);
+  $plan = new BattleCommandTimeline(BattleTurnTimings::fromTotalDuration(1), target: $effect);
+  $playback = new BattleCommandPlayback($plan, $hero, [$enemies[0]], BattlePoseRole::IDLE,
+    static fn() => null, static fn() => null);
+  $scales = [];
+  foreach (range(0, 4) as $frame) { $scales[$plan->getCommandFrameForAuthoredFrame('target', $frame)] = 1.25; }
+  $cells = [];
+  foreach ($presentation->collectScaledFieldResources($playback, $scales, 0, true, false) as $resource) {
+    if ($resource->asset === 'test-sprite.png') { $cells[$resource->sourceRect->x][] = $resource->base->brightness; }
+  }
+  expect($cells)->toHaveCount(2);
+  foreach ($cells as $brightness) { expect($brightness)->toEqualCanonicalizing([1.0, .5]); }
+  expect($playback->elapsedSeconds)->toBe(0.0);
+});
+
+it('prepares a reaction when the target enters the zoom and keeps all its visible cells', function () {
+  [$battle, $catalog, $hero, $enemies] = graphicalBattleFixture();
+  $reaction = new BattlerPose('test-sprite.png', columns: 2, frames: [0, 1]);
+  $catalog = new BattlePresentationCatalog($catalog->arenas, $catalog->actors, $catalog->enemies,
+    enemyPoses: ['Twin' => new BattlePoseSet(['damage' => $reaction])], ui: $catalog->ui, defaultArena: 'arena.test');
+  $presentation = GraphicalBattlePresentation::prepare($battle, $catalog, $this->root);
+  $effect = (new \Ichiloto\Engine\Animations\Timelines\EffectTimelineValidator($this->root))->compile('return',
+    ['fps' => 24, 'lengthFrames' => 8, 'tracks' => [
+      ['id' => 'reaction', 'type' => 'battler-reaction', 'role' => 'damage',
+        'keyframes' => [['frame' => 2, 'duration' => 4]]],
+      ['id' => 'motion', 'type' => 'battler-motion', 'anchor' => 'target',
+        'keyframes' => [['frame' => 2, 'duration' => 2, 'payload' => ['x' => -1000, 'y' => 0]]]],
+    ]], forBattle: true);
+  $plan = new BattleCommandTimeline(BattleTurnTimings::fromTotalDuration(1), target: $effect);
+  $playback = new BattleCommandPlayback($plan, $hero, [$enemies[0]], BattlePoseRole::IDLE,
+    static fn() => null, static fn() => null);
+  $collect = static fn(array $scales): array => \Ichiloto\Engine\Rendering\Presentation\PresentationSession::runForSession(
+    static fn(string $cap): bool => true,
+    static fn(): array => $presentation->collectScaledFieldResources($playback, $scales, 0, true, true));
+  $scales = $expected = [];
+  foreach (range(0, 7) as $frame) {
+    $tick = $plan->getCommandFrameForAuthoredFrame('target', $frame);
+    $scales[$tick] = 1.25;
+    $single = $collect([$tick => 1.25]);
+    $cells = array_filter($single, static fn($resource) => $resource->asset === 'test-sprite.png');
+    expect($cells)->toHaveCount(in_array($frame, [4, 5], true) ? 2 : 0);
+    $expected += $single;
+  }
+  expect($collect($scales))->toEqual($expected)->and($playback->elapsedSeconds)->toBe(0.0);
 });
 
 it('declares the selected animated pose cells rather than retaining only its current picture', function (bool $reduced) {
@@ -511,8 +578,10 @@ final class GraphicalCommandFixtureAction extends \Ichiloto\Engine\Battle\Battle
   }
 }
 
-function graphicalCommandRuntime(bool $atb, bool $reduced = false, bool $enemyActs = false, ?BattlePoseSet $poses = null): array
+function graphicalCommandRuntime(bool $atb, bool $reduced = false, bool $enemyActs = false, ?BattlePoseSet $poses = null,
+  ?string $root = null, bool $warmCommands = true): array
 {
+  $root ??= __DIR__ . '/../Fixtures/Renderer';
   ConfigStore::put(Ichiloto\Engine\Util\Config\ProjectConfig::class,
     new PlaySettings(['accessibility' => ['reducedMotion' => $reduced]]));
   [$battle, $catalog, $hero, $enemies] = graphicalBattleFixture();
@@ -520,7 +589,13 @@ function graphicalCommandRuntime(bool $atb, bool $reduced = false, bool $enemyAc
   $poses ??= new \Ichiloto\Engine\Battle\Presentation\BattlePoseSet(array_fill_keys(['idle', 'skill', 'damage', 'heal', 'knockout'], $pose));
   $catalog = new BattlePresentationCatalog($catalog->arenas, $catalog->actors, $catalog->enemies, ui: $catalog->ui, defaultArena: $catalog->defaultArena,
     actorPoses: ['Hero' => $poses], enemyPoses: ['Twin' => $poses]);
-  $presentation = GraphicalBattlePresentation::prepare($battle, $catalog, __DIR__ . '/../Fixtures/Renderer');
+  $presentation = GraphicalBattlePresentation::prepare($battle, $catalog, $root);
+  if ($warmCommands) {
+    // Pose and clock assertions below start at a ready command. Cold handoff is exercised separately.
+    $facts = new \Ichiloto\Engine\Battle\Presentation\BattleArtworkFacts($root);
+    foreach ($poses->getDeclaredPoses() as $declared) { $facts->addPose($declared); }
+    $facts->prepare();
+  }
   $scene = graphicalBattleScene($battle, $presentation);
   $scene->ui = new class($scene) extends BattleScreen {
     public bool $failRedraw = false;
@@ -548,6 +623,50 @@ function graphicalCommandRuntime(bool $atb, bool $reduced = false, bool $enemyAc
   return [$engine, new \Ichiloto\Engine\Battle\Engines\BattleEngineContext($game, $battle->party, $battle->troop, $scene->ui),
     $scene, $presentation, $action, $turn, $context];
 }
+
+it('holds a cold ordinary command before its first frame and resolves it once when its source geometry arrives',
+  function (bool $atb, bool $enemyActs): void {
+    if (!function_exists('imagecreatefrompng') || !function_exists('proc_open')) {
+      $this->markTestSkipped('The fixture needs PNG decoding and the PHP worker.');
+    }
+    $root = createTestDirectory('cold-ordinary-command');
+    foreach (['graphical-canvas/synthetic-320x180.png' => [320, 180],
+      'graphical-canvas/synthetic-143x181.png' => [143, 181], 'command.png' => [16, 8],
+      'transit.png' => [16, 8]] as $asset => [$width, $height]) {
+      \Tests\Support\Rendering\writeTestPng($root . '/' . $asset, $width, $height);
+    }
+    $actionPose = new BattlerPose('command.png', columns: 2, frames: [0, 1], loop: false);
+    $move = new BattlerPose('transit.png', columns: 2, frames: [0, 1]);
+    [$engine, $context, $scene, , $action, $turn] = graphicalCommandRuntime($atb, enemyActs: $enemyActs,
+      poses: new BattlePoseSet(['skill' => $actionPose, 'move' => $move]), root: $root, warmCommands: false);
+    $delta = new ReflectionProperty(\Ichiloto\Engine\Core\Time::class, 'deltaTime');
+    $stages = [];
+    \Ichiloto\Engine\Diagnostics\LatencyTrace::configure(static function (array $record) use (&$stages): void {
+      if (str_starts_with($record['stage'], 'battle.command.')) { $stages[] = $record['stage']; }
+    });
+    try {
+      $delta->setValue(null, 2);
+      $engine->run($context);
+      $field = $scene->ui->fieldWindow;
+      expect($field->getCommandPlayback())->toBeNull()->and($action->executions)->toBe(0)
+        ->and($stages)->toBe(['battle.command.committed']);
+      $deadline = hrtime(true) + 5_000_000_000;
+      do {
+        usleep(2_000);
+        $engine->run($context);
+        $playback = $field->getCommandPlayback();
+      } while ($playback === null && hrtime(true) < $deadline);
+      expect($playback)->not->toBeNull()->and($playback->session->currentFrame)->toBe(0)
+        ->and($action->executions)->toBe(0)->and($turn->targets[0]->stats->currentHp)->toBe(100)
+        ->and($stages)->toBe(['battle.command.committed', 'battle.command.playback_started']);
+      $delta->setValue(null, 10);
+      $engine->run($context);
+      expect($action->executions)->toBe(1)->and($turn->targets[0]->stats->currentHp)->toBe(93);
+    } finally {
+      $engine->stop();
+      \Ichiloto\Engine\Diagnostics\LatencyTrace::configure();
+    }
+  })->with([false, true])->with([false, true]);
 
 function graphicalCompletePoseSet(): BattlePoseSet
 {
@@ -613,7 +732,8 @@ it('removes acting markers and labels while preserving command advance and retur
     ->and($actor->stats->currentHp)->toBe(100);
 })->with([false, true])->with([false, true])->with([false, true])->with([1.0, 1.05]);
 
-it('draws only command-owned flash-step echoes and seeks the same atlas cells out of order', function (bool $targetClock) {
+it('draws only command-owned flash-step echoes and seeks the same atlas cells out of order', function (bool $targetClock,
+  \Ichiloto\Engine\Animations\ActionMovement $movement) {
   [$battle, $catalog, $hero, $enemies] = graphicalBattleFixture();
   $pose = new BattlerPose('graphical-canvas/synthetic-320x180.png', columns: 4, rows: 2, frames: [2],
     fps: 24, loop: false, impactFrame: 0, entryFrames: [0, 1], exitFrames: [3], guardFrame: 4);
@@ -653,7 +773,7 @@ it('draws only command-owned flash-step echoes and seeks the same atlas cells ou
     new \Ichiloto\Engine\Battle\Actions\AttackAction('Attack'), '',
     new BattleTurnTimings(.1, .1, .1, .1, .1, .1, .1), null, $effect,
     function () use (&$impacts): void { $impacts++; }, static fn() => [], static fn() => null,
-    movement: \Ichiloto\Engine\Animations\ActionMovement::FLASH_STEP, animationId: 1, flashStep: $plan->flashStep);
+    movement: $movement, animationId: 1, flashStep: $plan->flashStep);
   $runner->begin();
   expect(graphicalCombatantImage($presentation->frame($scene->ui->fieldWindow), $hero)->sourceRect?->y)->toBe(90);
   $runner->update(110 / 120);
@@ -662,11 +782,36 @@ it('draws only command-owned flash-step echoes and seeks the same atlas cells ou
     ->and($runner->playback->getFlashStepEchoes())->toHaveCount(2)
     ->and(graphicalCombatantImage($presentation->frame($scene->ui->fieldWindow), $hero)->sourceRect?->x)->toBe(80)
     ->and($impacts)->toBe(0);
+  $routed = $runner->playback->plan->travel;
+  $arrival = $routed->getPositionAtProgress(1);
+  $targetGround = $presentation->getSlot($enemies[0]);
+  $past = ($arrival->x - $targetGround->x) * $routed->facingSign > 0;
+  $pastTarget = $movement === \Ichiloto\Engine\Animations\ActionMovement::FLASH_STEP_PAST_TARGET;
+  expect($past)->toBe($pastTarget);
+  if ($pastTarget) {
+    $ground = $presentation->layout->getGround($presentation->arena);
+    expect($arrival->y)->toBeGreaterThanOrEqual($ground->top)->toBeLessThanOrEqual($ground->bottom);
+    $film = new \Ichiloto\Engine\Battle\Presentation\BattleCommandPreview($battle, $runner->playback->plan, $hero,
+      [$enemies[0]], BattlePoseRole::ATTACK, $catalog, $this->root);
+    $held = graphicalCombatantImage($film->getFrameAtIndex($runner->playback->plan->phases['target']['start'])->canvas, $hero);
+    $standing = $presentation->frame();
+    $rows = \Ichiloto\Engine\Rendering\Sprites\PngAssetBounds::getSolidRowsForImages($this->root,
+      [$held, ...array_map(static fn($battler) => graphicalCombatantImage($standing, $battler), $enemies)]);
+    expect($rows[0]['rows'])->not->toBeEmpty();
+    foreach (array_slice($rows, 1) as $other) {
+      foreach (array_intersect_key($rows[0]['rows'], $other['rows']) as $y => [$left, $right]) {
+        expect($other['rows'][$y][1] < $left || $other['rows'][$y][0] > $right)->toBeTrue();
+      }
+    }
+  }
   $runner->update(2);
   expect($impacts)->toBe(1)->and($runner->playback->getFlashStepEchoes())->toBe([]);
   $runner->dispose();
   expect($scene->ui->fieldWindow->getCommandPlayback())->toBeNull();
-})->with([false, true]);
+})->with([false, true])->with([
+  \Ichiloto\Engine\Animations\ActionMovement::FLASH_STEP,
+  \Ichiloto\Engine\Animations\ActionMovement::FLASH_STEP_PAST_TARGET,
+]);
 
 it('draws authored wake only during transit behind the moving actor with reversed return art', function () {
   [$battle, $catalog, $hero, $enemies] = graphicalBattleFixture();
@@ -700,6 +845,54 @@ it('draws authored wake only during transit behind the moving actor with reverse
       ->and($image->destination->x)->toBe(round($x))->and($image->destination->y)->toBe(round($pivotY - .4 * $unit))
       ->and($read($frame, true))->toBeNull();
   }
+});
+
+it('keeps the held landing clear when the target advances to a wider resting cell', function () {
+  if (!function_exists('imagecreatetruecolor')) { $this->markTestSkipped('Requires GD for the synthetic battle atlas.'); }
+  [$battle, $catalog, $hero, $enemies] = graphicalBattleFixture();
+  $this->root = createBattleArtworkRoot($this->root);
+  $asset = 'graphical-canvas/landing-idle-atlas.png';
+  $atlas = imagecreatetruecolor(400, 181);
+  imagealphablending($atlas, false);
+  imagesavealpha($atlas, true);
+  imagefill($atlas, 0, 0, imagecolorallocatealpha($atlas, 0, 0, 0, 127));
+  $solid = imagecolorallocatealpha($atlas, 210, 110, 65, 0);
+  imagefilledrectangle($atlas, 150, 35, 179, 180, $solid);
+  imagefilledrectangle($atlas, 350, 35, 379, 180, $solid);
+  imagefilledrectangle($atlas, 200, 35, 349, 120, $solid);
+  expect(imagepng($atlas, $this->root . '/' . $asset))->toBeTrue();
+  $pose = new BattlerPose('graphical-canvas/synthetic-320x180.png', columns: 4, rows: 2, frames: [2],
+    fps: 24, loop: false, impactFrame: 0, entryFrames: [0, 1], exitFrames: [3], guardFrame: 4);
+  $createCatalog = static fn(array $frames): BattlePresentationCatalog => new BattlePresentationCatalog(
+    $catalog->arenas, $catalog->actors, $catalog->enemies, ui: $catalog->ui, defaultArena: $catalog->defaultArena,
+    actorPoses: ['Hero' => new BattlePoseSet([], actionPoses: [1 => $pose])],
+    enemyPoses: ['Twin' => new BattlePoseSet(['idle' => new BattlerPose($asset, columns: 2, frames: $frames, fps: 2)])]);
+  $fixed = $createCatalog([0]);
+  $animated = $createCatalog([0, 1]);
+  $target = [$enemies[0]];
+  $movement = \Ichiloto\Engine\Animations\ActionMovement::FLASH_STEP_PAST_TARGET;
+  $plan = fn(BattlePresentationCatalog $candidate) => GraphicalBattlePresentation::prepare($battle, $candidate, $this->root)
+    ->planActionTravel($hero, $target, new AttackAction('Attack'), animationId: 1, movement: $movement);
+  $unsafe = $plan($fixed);
+  $safe = $plan($animated);
+  expect($unsafe->isPossible)->toBeTrue()->and($safe->isPossible)->toBeTrue();
+  $flash = new \Ichiloto\Engine\Animations\FlashStepTiming(24, 20, 3, 10, 3, 7, 0);
+  $overlapsAtArrival = function ($route) use ($flash, $pose, $battle, $hero, $target, $animated): bool {
+    $timeline = new BattleCommandTimeline(new BattleTurnTimings(.1, .1, .1, .1, .1, .1, .1),
+      travel: $route, actionPoseOverride: $pose, flashStep: $flash);
+    $preview = new \Ichiloto\Engine\Battle\Presentation\BattleCommandPreview($battle, $timeline, $hero,
+      $target, BattlePoseRole::ATTACK, $animated, $this->root);
+    $frame = $preview->getFrameAtIndex($timeline->phases['target']['start'])->canvas;
+    $standing = graphicalCombatantImage($frame, $target[0]);
+    expect($standing->sourceRect?->x)->toBe(200);
+    [$held, $enemy] = array_column(\Ichiloto\Engine\Rendering\Sprites\PngAssetBounds::getSolidRowsForImages(
+      $this->root, [graphicalCombatantImage($frame, $hero), $standing]), 'rows');
+    foreach (array_intersect_key($held, $enemy) as $row => [$left, $right]) {
+      if ($right >= $enemy[$row][0] && $left <= $enemy[$row][1]) { return true; }
+    }
+    return false;
+  };
+  expect($overlapsAtArrival($unsafe))->toBeTrue()->and($overlapsAtArrival($safe))->toBeFalse();
 });
 
 it('uses the same ranged action variant for the landing reach and the drawn atlas cell', function (bool $far) {
@@ -1333,11 +1526,11 @@ it('inherits one reference body scale across every pose and sheet frame for eith
   $roles = [];
   foreach (BattlePoseRole::cases() as $index => $role) {
     $roles[$role->value] = match ($index % 3) {
-      0 => new BattlerPose('graphical-canvas/synthetic-143x181.png', pivotX: .4, pivotY: .9),
+      0 => new BattlerPose('graphical-canvas/synthetic-143x181.png', loop: !$role->isStepPose(), pivotX: .4, pivotY: .9),
       1 => new BattlerPose('graphical-canvas/synthetic-320x180.png', columns: 2, frames: [0, 1], restFrame: 1,
-        pivotX: .7, pivotY: .9),
+        loop: !$role->isStepPose(), pivotX: .7, pivotY: .9),
       2 => new BattlerPose('graphical-canvas/synthetic-320x180.png', columns: 4, rows: 3, frames: [0, 1], restFrame: 1,
-        pivotX: .6, pivotY: .75),
+        loop: !$role->isStepPose(), pivotX: .6, pivotY: .75),
     };
   }
   $set = new BattlePoseSet($roles, $referenceScale ? null : $displayWidth);
@@ -2215,18 +2408,13 @@ it('plays two explicitly authored slash passes after caster art with one real co
     chdir($root);
     \Ichiloto\Engine\Battle\BattleCommandCatalog::beginBattle();
     $poses = graphicalCompletePoseSet();
-    [$engine, $context, $scene, , , $turn] = graphicalCommandRuntime($atb, $reduced, poses: $poses);
+    [$engine, $context, $scene, $presentation, , $turn] = graphicalCommandRuntime($atb, $reduced,
+      poses: $poses, root: $root . '/assets');
     new ReflectionProperty(Ichiloto\Engine\Core\Game::class, 'audioManager')->setValue($scene->getGame(),
       new class extends \Ichiloto\Engine\Audio\AudioManager {
         public function __construct() {}
         public function playSystemSound(\Ichiloto\Engine\Audio\Enumerations\SystemSound $sound): void {}
       });
-    [, $catalog] = graphicalBattleFixture();
-    $battle = new ReflectionProperty(BattleScene::class, 'config')->getValue($scene);
-    $catalog = new BattlePresentationCatalog($catalog->arenas, $catalog->actors, $catalog->enemies,
-      ui: $catalog->ui, defaultArena: $catalog->defaultArena, actorPoses: ['Hero' => $poses], enemyPoses: ['Twin' => $poses]);
-    $presentation = GraphicalBattlePresentation::prepare($battle, $catalog, $root . '/assets');
-    new ReflectionProperty(BattleScene::class, 'graphicalPresentation')->setValue($scene, $presentation);
     $turn->battler->stats->currentMp = $turn->battler->stats->totalMp = 10;
     $turn->targets[0]->stats->defence = 0;
     $turn->action = new \Ichiloto\Engine\Battle\Actions\SkillBattleAction(new \Ichiloto\Engine\Entities\Skills\SpecialSkill(
@@ -2385,6 +2573,89 @@ it('composes Results over the frozen real battlefield without changing awarded g
   $scene->beginResults();
   expect($scene->resultsPlayback->currentStage()['kind'])->toBe('primary')
     ->and($hero->currentExp)->toBe($awardedExperience);
+});
+
+it('keeps Results out of battle entry and opens it with ready artwork for the actual award recipients', function () {
+  $root = createTestDirectory('results-artwork-residency');
+  $file = $root . '/' . BattlePresentationCatalog::FILE;
+  mkdir(dirname($file), 0700, true);
+  foreach (['skin.png', 'pause.png', 'results.png', 'hero.png', 'other.png'] as $asset) {
+    \Tests\Support\Rendering\writeTestPng($root . '/' . $asset, 32, 48);
+  }
+  $code = <<<'PHP'
+<?php
+use Ichiloto\Engine\Battle\Presentation\BattlePresentationCatalog;
+use Ichiloto\Engine\Battle\Presentation\BattlePauseSkin;
+use Ichiloto\Engine\Battle\Presentation\BattleResultsSkin;
+use Ichiloto\Engine\Rendering\Presentation\Canvas\CanvasNineSlice;
+use Ichiloto\Engine\Rendering\Presentation\SpriteSourceRect;
+$catalog = require __FIXTURE__;
+$art = static fn(string $asset) => new CanvasNineSlice($asset, new SpriteSourceRect(0, 0, 32, 48));
+return new BattlePresentationCatalog([], [], [], ui: $catalog->ui, pause: new BattlePauseSkin(
+  array_fill_keys(BattlePauseSkin::TEXTURES, $art('pause.png')),
+  array_fill_keys(BattlePauseSkin::COLORS, $catalog->ui->skin->colors['text'])), results: new BattleResultsSkin(
+  ['selector' => $art('skin.png')] + array_fill_keys(
+    ['panel', 'quiet', 'track', 'selector', 'portrait', 'exp', 'divider', 'button'], $art('results.png')),
+  array_fill_keys(['text', 'muted', 'accent', 'positive', 'negative', 'ink'], $catalog->ui->skin->colors['text']),
+  ['Hero' => ['menu' => $art('hero.png')], 'Other' => ['menu' => $art('other.png')]]));
+PHP;
+  file_put_contents($file, str_replace('__FIXTURE__',
+    var_export(__DIR__ . '/../Fixtures/BattlePresentation/shared-ui.php', true), $code));
+  $capabilities = ['graphical_canvas', 'sprite_source_rect', 'canvas_clip_opacity', 'canvas_glyph_effects', 'asset_holds'];
+  $transport = new FakeRendererTransport();
+  $transport->batches[] = [RendererEvent::fromJson(json_encode(['protocol' => 2,
+    'type' => 'ready', 'capabilities' => $capabilities], JSON_THROW_ON_ERROR))];
+  $runtime = new RendererRuntime(new RendererRuntimeConfig(new RendererProcessConfig(['fixture']), $root,
+    requiredCapabilities: $capabilities), $transport);
+  $acknowledge = static function (array $requests) use ($runtime): void {
+    $runtime->assetHolds->applyFeedback(AssetHoldFeedback::fromArray(['holds' =>
+      array_map(static fn($r): array => ['id' => $r->id, 'revision' => $r->revision,
+        'attempt' => 1, 'state' => 'held', 'regionBytes' => 256, 'baseBytes' => 0], $requests),
+      'holdCapacity' => createTestAssetHoldCapacity(0, 0)]));
+  };
+  $scene = null;
+  try {
+    $runtime->start('Results artwork fixture', 135, 36);
+    [$fixture, , $hero] = graphicalBattleFixture(true);
+    $scene = graphicalBattleConfigurationScene($runtime);
+    $scene->configure(new BattleConfig($fixture->party, $fixture->troop));
+    new ReflectionProperty(AbstractScene::class, 'camera')->setValue($scene, new Camera($scene, 135, 36));
+    $scene->ui = new BattleScreen($scene);
+    $scene->prepareBattleResources();
+    $entry = $scene->getBattleResourceRequests();
+    expect(array_map(static fn($r) => $r->resource->asset, $entry))->toBe(['skin.png']);
+    $acknowledge($entry);
+    expect($scene->canPresentSceneFrame())->toBeTrue();
+
+    $scene->result = new BattleResult('Victory', rewards: new BattleRewards(10000, 42,
+      [ExperienceAwarder::award($hero, 10000)]));
+    $awardedExperience = $hero->currentExp;
+    $scene->beginResults();
+    $victory = new \Ichiloto\Engine\Scenes\Battle\States\BattleVictoryState(
+      new \Ichiloto\Engine\Scenes\SceneStateContext($scene));
+    $scene->setState($victory);
+    $desired = $runtime->assetHolds->getDesiredRequests();
+    expect(array_map(static fn($r) => $r->resource->asset, $desired))->toBe(['skin.png', 'results.png', 'hero.png'])
+      ->and($desired[0])->toBe($entry[0])
+      ->and($scene->canPresentSceneFrame())->toBeFalse()
+      ->and(array_column($scene->getPresentationCanvas()->textLayers, 'id'))->not->toContain('results-heading');
+    new ReflectionProperty(\Ichiloto\Engine\Core\Time::class, 'deltaTime')->setValue(null, 10.0);
+    $victory->execute();
+    expect($scene->resultsPlayback->reveal())->toBe(0.0);
+    $acknowledge($desired);
+    $victory->execute();
+    expect($scene->resultsPlayback->reveal())->toBe(0.0)->and($scene->canPresentSceneFrame())->toBeTrue();
+    new ReflectionProperty(\Ichiloto\Engine\Core\Time::class, 'deltaTime')->setValue(null, 0.2);
+    $victory->execute();
+    expect($scene->resultsPlayback->reveal())->toBeGreaterThan(0)
+      ->and(array_column($scene->getPresentationCanvas()->textLayers, 'id'))->toContain('results-heading');
+    $scene->endResults();
+    expect($runtime->assetHolds->getDesiredRequests())->toBe($entry)
+      ->and($hero->currentExp)->toBe($awardedExperience);
+  } finally {
+    $scene?->endResults();
+    $runtime->shutdown();
+  }
 });
 
 it('plays the EXP tally while graphical Results count EXP, never for the terminal projection, and stops on close', function (bool $graphical) {
@@ -3787,33 +4058,40 @@ it('keeps the production runner alive through the last authored recovery entry a
 })->with(\Ichiloto\Engine\Battle\Enumerations\BattlePace::cases())->with([false, true]);
 
 
-it('draws authored movement sheets on the real command runner phase clocks', function (bool $atb, bool $reduced, bool $separateReturn) {
+it('draws only the authored step and walk back for a short command advance', function (
+  bool $atb, bool $reduced, bool $separateReturn, bool $enemyActs
+) {
   $asset = 'graphical-canvas/synthetic-320x180.png';
   $roles = [
     'idle' => new BattlerPose($asset, columns: 4, frames: [3], restFrame: 3),
     'skill' => new BattlerPose($asset, columns: 4, frames: [2], restFrame: 2),
-    'move' => new BattlerPose($asset, columns: 4, frames: [0,1], fps: 20),
+    'move' => new BattlerPose($asset, columns: 4, frames: [2, 3], entryFrames: [3], exitFrames: [3]),
+    'return' => new BattlerPose($asset, columns: 4, frames: [2, 3], exitFrames: [2]),
+    'walk' => new BattlerPose($asset, columns: 4, frames: [0, 1], loop: false),
   ];
-  if ($separateReturn) { $roles['return'] = new BattlerPose($asset, columns: 4, frames: [1,0], fps: 20, loop: false); }
-  [$engine, $context, $scene, $presentation, , $turn, $turnContext] = graphicalCommandRuntime($atb, $reduced, poses: new BattlePoseSet($roles));
+  if ($separateReturn) { $roles['walk-return'] = new BattlerPose($asset, columns: 4, frames: [1, 0], loop: false); }
+  [$engine, $context, $scene, $presentation, , $turn, $turnContext] = graphicalCommandRuntime(
+    $atb, $reduced, $enemyActs, new BattlePoseSet($roles));
   $engine->run($context);
   $field = $scene->ui->fieldWindow;
   $playback = $field->getCommandPlayback();
-  expect($playback)->not->toBeNull()->and($playback->plan->movementPoses)->toBe(!$reduced);
+  expect($playback)->not->toBeNull()->and($playback->plan->movementPoses)->toBe(!$reduced)
+    ->and(array_intersect(['enter-advance', 'exit-advance', 'enter-return', 'exit-return'], array_keys($playback->plan->phases)))->toBe([])
+    ->and($playback->plan->travel)->toBeNull();
   $facing = graphicalCombatantImage($presentation->frame($field), $turn->battler)->flipX;
   $assertCell = function (int $cell) use ($presentation, $field, $turn, $facing): void {
     $image = graphicalCombatantImage($presentation->frame($field), $turn->battler);
     expect($image->sourceRect->x)->toBe($cell * 80)->and($image->flipX)->toBe($facing);
   };
   $assertCell($reduced ? 3 : 0);
-  $playback->update(1 / 20);
+  $playback->update(ceil($playback->plan->phases['advance']['length'] / 2) / 120);
   $assertCell($reduced ? 3 : 1);
   $announce = $playback->plan->phases['announce']['start'];
   $playback->update(($announce - $playback->session->currentFrame) / 120);
   $assertCell(2);
   $home = $playback->plan->phases['return']['start'];
   $playback->update(($home - $playback->session->currentFrame) / 120);
-  $assertCell($reduced ? 3 : ($separateReturn ? 1 : 0));
+  $assertCell($reduced || !$separateReturn ? 3 : 1);
   if ($separateReturn) {
     $quarter = max(1, (int)floor($playback->plan->phases['return']['length'] / 4));
     $playback->update($quarter / 120);
@@ -3822,11 +4100,11 @@ it('draws authored movement sheets on the real command runner phase clocks', fun
   } else {
     $playback->update(1 / 20);
   }
-  $assertCell($reduced ? 3 : ($separateReturn ? 0 : 1));
+  $assertCell($reduced || !$separateReturn ? 3 : 0);
   $playback->update(10);
   $assertCell(3);
   $engine->actionExecutionState->exit($turnContext);
-})->with([false, true])->with([false, true])->with([false, true]);
+})->with([false, true])->with([false, true])->with([false, true])->with([false, true]);
 
 it('runs the actual command to contact and returns on distance clocks with fixed facing', function (bool $enemyActs, bool $reduced) {
   [$battle, $catalog, $hero, $enemies] = graphicalBattleFixture();
@@ -5153,7 +5431,8 @@ it('admits a return hop peak only where the real command draws it and resolves o
   expect($travel->isPossible)->toBeTrue();
   $count = 0;
   $plan = new BattleCommandTimeline(new BattleTurnTimings(.1, .1, .1, .1, .1, .1, .1),
-    travel: $travel, movementPoses: true, movePose: $move, returnPose: $return);
+    travel: $travel, movementPoses: true, movePose: $move, returnPose: $return,
+    movement: \Ichiloto\Engine\Animations\ActionMovement::RUN_TO_TARGET);
   $playback = new BattleCommandPlayback($plan, $hero, [$target], BattlePoseRole::ATTACK,
     function () use (&$count): void { $count++; }, static function (): void {});
   $playback->begin();
@@ -5184,12 +5463,13 @@ it('still refuses a genuinely out-of-arena first hop or stationary brake drawing
     ->and($travel->getWaypoints())->toBe([]);
 })->with(['return-first', 'move-exit']);
 
-it('warms roster poses at battle entry and action-only cells when the command selects them', function () {
+it('warms active roster poses at battle entry and action-only cells when the command selects them', function () {
   if (!function_exists('imagecreatefrompng')) { $this->markTestSkipped('Optional GD PNG inspection is unavailable.'); }
   [$old, $catalog, $hero] = graphicalBattleFixture();
   $this->root = createTestDirectory('battle-entry-pose-facts');
   foreach (['graphical-canvas/synthetic-143x181.png' => [143, 181],
-    'graphical-canvas/synthetic-320x180.png' => [320, 180], 'all-poses.png' => [12, 8], 'reserve.png' => [8, 4]] as $asset => [$w, $h]) {
+    'graphical-canvas/synthetic-320x180.png' => [320, 180], 'all-poses.png' => [12, 8], 'reserve.png' => [8, 4],
+    'movement.png' => [8, 4], 'walk.png' => [8, 4], 'reaction.png' => [8, 4], 'ordinary.png' => [8, 4]] as $asset => [$w, $h]) {
     if (!is_dir(dirname($this->root . '/' . $asset))) { mkdir(dirname($this->root . '/' . $asset), recursive: true); }
     \Tests\Support\Rendering\writeTestPng($this->root . '/' . $asset, $w, $h);
   }
@@ -5205,8 +5485,14 @@ it('warms roster poses at battle entry and action-only cells when the command se
   $action = new BattlerPose('all-poses.png', columns: 3, rows: 2, frames: [1, 2], loop: false,
     restFrame: 5, impactFrame: 0, entryFrames: [0], exitFrames: [3], guardFrame: 4);
   $reserve = new BattlerPose('reserve.png', columns: 2, frames: [0, 1]);
+  $move = new BattlerPose('movement.png', columns: 2, frames: [0, 1]);
+  $walk = new BattlerPose('walk.png', columns: 2, frames: [0, 1], loop: false);
+  $reaction = new BattlerPose('reaction.png', columns: 2, frames: [0, 1], loop: false);
+  $ordinary = new BattlerPose('ordinary.png', columns: 2, frames: [0, 1], loop: false);
   $catalog = new BattlePresentationCatalog($catalog->arenas, $actors, $catalog->enemies,
-    actorPoses: ['Hero' => new BattlePoseSet(['idle' => $idle], actionPoses: [99 => $action]),
+    actorPoses: ['Hero' => new BattlePoseSet([
+      'idle' => $idle, 'move' => $move, 'walk' => $walk, 'damage' => $reaction, 'magic' => $ordinary,
+    ], actionPoses: [99 => $action]),
       'Reserve' => new BattlePoseSet(['idle' => $reserve])], ui: $catalog->ui, defaultArena: 'arena.test');
   $records = [];
   \Ichiloto\Engine\Diagnostics\LatencyTrace::configure(function (array $r) use (&$records): void { $records[] = $r; });
@@ -5215,7 +5501,8 @@ it('warms roster poses at battle entry and action-only cells when the command se
     $presentation = GraphicalBattlePresentation::prepare($battle, $catalog, $this->root);
     $decodes = array_values(array_filter($records, static fn($r) => $r['stage'] === 'png.bounds.decode'));
     expect(array_count_values(array_column($decodes, 'asset'))['all-poses.png'])->toBe(1)
-      ->and(array_count_values(array_column($decodes, 'asset'))['reserve.png'])->toBe(1)
+      ->and(array_column($decodes, 'asset'))->toContain('reaction.png')
+      ->and(array_column($decodes, 'asset'))->not->toContain('reserve.png', 'movement.png', 'walk.png', 'ordinary.png')
       ->and($action->getDeclaredSourceCells())->toBe([5, 1, 2, 0, 3, 4]);
     $entryScans = array_values(array_filter($records,
       static fn($r) => $r['stage'] === 'png.bounds.scan' && $r['asset'] === 'all-poses.png'));
@@ -5226,7 +5513,14 @@ it('warms roster poses at battle entry and action-only cells when the command se
     expect(array_filter($records, static fn($r) => in_array($r['stage'], ['png.bounds.decode', 'png.bounds.scan'], true)))
       ->toBe([]);
 
-    $preparation = $presentation->prepareActionArtwork($action);
+    $poses = $presentation->getCommandPoses($hero, 99, BattlePoseRole::MAGIC);
+    expect($poses)->toBe([$action, $ordinary, $walk])
+      ->and($presentation->getCommandPoses($hero, 99, BattlePoseRole::MAGIC, reducedMotion: true))->toBe([$action, $ordinary])
+      ->and($presentation->getCommandPoses($hero, 99, BattlePoseRole::ATTACK,
+        \Ichiloto\Engine\Animations\ActionMovement::RUN_TO_TARGET))->toBe([$action, $move])
+      ->and($presentation->getCommandPoses($hero, 99, BattlePoseRole::ATTACK,
+        \Ichiloto\Engine\Animations\ActionMovement::FLASH_STEP))->toBe([$action]);
+    $preparation = $presentation->prepareActionArtwork(...$poses);
     $deadline = hrtime(true) + 3_000_000_000;
     try {
       do {
@@ -5237,10 +5531,12 @@ it('warms roster poses at battle entry and action-only cells when the command se
     } finally { $preparation->cancel(); }
 
     $records = [];
-    foreach ($action->getDeclaredSourceCells() as $cell) {
-      $art = $action->getArtworkForCell($this->root, $cell);
-      \Ichiloto\Engine\Rendering\Sprites\PngAssetBounds::getVisibleBounds($this->root,
-        new CanvasImage('probe', $art->asset, new CanvasRectangle(0, 0, $art->width, $art->height), sourceRect: $art->sourceRect));
+    foreach ($poses as $pose) {
+      foreach ($pose->getDeclaredSourceCells() as $cell) {
+        $art = $pose->getArtworkForCell($this->root, $cell);
+        \Ichiloto\Engine\Rendering\Sprites\PngAssetBounds::getVisibleBounds($this->root,
+          new CanvasImage('probe', $art->asset, new CanvasRectangle(0, 0, $art->width, $art->height), sourceRect: $art->sourceRect));
+      }
     }
     expect(array_filter($records, static fn($r) => in_array($r['stage'], ['png.bounds.decode', 'png.bounds.scan'], true)))
       ->toBe([])->and($hero->stats->currentHp)->toBe($beforeHp);
@@ -5388,12 +5684,7 @@ it('checks resting formation geometry without composing effects or admitting a w
 
 it('plans travel from battler geometry independently of arena allocation admission', function () {
   [$battle, $catalog, $hero, $enemies] = graphicalBattleFixture();
-  $sourceRoot = $this->root;
-  $this->root = createTestDirectory('travel-allocation-independence');
-  mkdir($this->root . '/graphical-canvas', recursive: true);
-  foreach (['synthetic-143x181.png', 'synthetic-320x180.png'] as $file) {
-    copy($sourceRoot . '/graphical-canvas/' . $file, $this->root . '/graphical-canvas/' . $file);
-  }
+  $this->root = createBattleArtworkRoot($this->root);
   $baseline = GraphicalBattlePresentation::prepare($battle, $catalog, $this->root);
   $expected = $baseline->planActionTravel($hero, [$enemies[0]], new AttackAction('Contact'));
   // Metadata-only synthetic arena: route planning must never decode or admit its unrelated image allocation.
@@ -5418,12 +5709,7 @@ it('plans travel from battler geometry independently of arena allocation admissi
 
 it('clips an authored action pose at the viewport while preserving its full source and logical grip', function (float $x, float $y, float $pivotY, bool $reduced) {
   [$battle, $catalog, $hero, $enemies] = graphicalBattleFixture();
-  $sourceRoot = $this->root;
-  $this->root = createTestDirectory('pose-viewport-owner');
-  mkdir($this->root . '/graphical-canvas', recursive: true);
-  foreach (['synthetic-143x181.png', 'synthetic-320x180.png'] as $file) {
-    copy($sourceRoot . '/graphical-canvas/' . $file, $this->root . '/graphical-canvas/' . $file);
-  }
+  $this->root = createBattleArtworkRoot($this->root);
   \Tests\Support\Rendering\writeTestPng($this->root . '/overhanging-action.png', 400, 400);
   $pose = new BattlerPose('overhanging-action.png', loop: false, pivotX: .05, pivotY: $pivotY, impactFrame: 0,
     attachmentPoints: [['cell' => 0, 'name' => 'grip', 'point' => ['x' => .05, 'y' => $pivotY]]]);
@@ -5457,14 +5743,9 @@ it('clips an authored action pose at the viewport while preserving its full sour
 })->with(['upper left' => [200.0, 200.0, .95], 'upper right' => [1250.0, 200.0, .95],
   'lower left' => [200.0, 570.0, .05], 'lower right' => [1250.0, 570.0, .05]])->with([false, true]);
 
-it('only prepares artwork for battle members the roster can put on the field', function (bool $promote) {
+it('prepares a reserve body at its real slot after promotion', function (bool $promote) {
   [$fixture, $catalog, $hero] = graphicalBattleFixture();
-  $sourceRoot = $this->root;
-  $this->root = createTestDirectory('reserve-artwork');
-  mkdir($this->root . '/graphical-canvas', recursive: true);
-  foreach (['synthetic-143x181.png', 'synthetic-320x180.png'] as $file) {
-    copy($sourceRoot . '/graphical-canvas/' . $file, $this->root . '/graphical-canvas/' . $file);
-  }
+  $this->root = createBattleArtworkRoot($this->root);
   $reserve = new Character('Reserve', 1, new Stats(currentHp: 100, totalHp: 100));
   $fixture->party->addMember($reserve);
   $fixture->party->setBattleSize(1);
@@ -5478,7 +5759,7 @@ it('only prepares artwork for battle members the roster can put on the field', f
     ui: $catalog->ui, defaultArena: 'arena.test');
   $presentation = GraphicalBattlePresentation::prepare($battle, $catalog, $this->root);
   $resources = $presentation->collectBattleResources();
-  expect(in_array($asset, array_column($resources, 'asset'), true))->toBe($promote)
+  expect(array_column($resources, 'asset'))->not->toContain($asset)
     ->and(graphicalCombatantImage($presentation->frame(), $reserve))->toBeNull();
 
   $hero->stats->currentHp = 0;
@@ -5489,7 +5770,7 @@ it('only prepares artwork for battle members the roster can put on the field', f
     expect($image?->asset)->toBe($asset);
     $prepared = \Ichiloto\Engine\Rendering\Assets\AssetHoldResource::fromCanvasImage(
       $image, \Ichiloto\Engine\Rendering\Assets\AssetHoldCanvas::fromCanvas($frame));
-    expect($resources)->toHaveKey($prepared->getKey());
+    expect($presentation->collectBattleResources())->toHaveKey($prepared->getKey());
   }
 })->with([false, true]);
 
@@ -5616,3 +5897,44 @@ it('sends a horizontal beam past the field edge without redirecting the selected
     expect(fn() => $library->compile('bad-ray', $invalid, true))->toThrow(InvalidArgumentException::class);
   }
 })->with([false, true]);
+
+it('traces the authored clock of the submitted battle drawing without advancing it', function () {
+  [$battle, $catalog, $hero, $enemies] = graphicalBattleFixture();
+  $presentation = GraphicalBattlePresentation::prepare($battle, $catalog, $this->root);
+  $scene = graphicalBattleScene($battle, $presentation);
+  new ReflectionProperty(BattleScene::class, 'state')->setValue($scene,
+    new ReflectionClass(\Ichiloto\Engine\Scenes\Battle\States\BattleRunState::class)->newInstanceWithoutConstructor());
+  $effect = (new EffectTimelineLibrary($this->root))->compile('test-sample', [
+    'fps' => 10, 'lengthFrames' => 6, 'restFrame' => 0, 'tracks' => [[
+      'id' => 'mark', 'type' => 'image', 'asset' => 'test-sprite.png', 'anchor' => 'caster',
+      'keyframes' => [['frame' => 0, 'duration' => 6]],
+    ]]], true);
+  $plan = new BattleCommandTimeline(new BattleTurnTimings(.1, .1, .1, .1, .1, .1, .1), target: $effect);
+  $playback = new BattleCommandPlayback($plan, $hero, $enemies, BattlePoseRole::ATTACK,
+    static function (): void {}, static function (): void {});
+  $scene->ui->fieldWindow->setCommandPlayback($playback);
+  $playback->update(($plan->phases['target']['start'] + 24) / BattleCommandTimeline::FPS);
+  $tick = $playback->session->currentFrame;
+  $transport = new FakeRendererTransport();
+  $capabilities = $presentation->requiredCapabilities();
+  $transport->batches[] = [RendererEvent::fromJson(json_encode(['protocol' => 2, 'type' => 'ready',
+    'capabilities' => $capabilities], JSON_THROW_ON_ERROR))];
+  $runtime = new RendererRuntime(new RendererRuntimeConfig(new RendererProcessConfig(['fixture']), $this->root,
+    requiredCapabilities: $capabilities), $transport);
+  $scene->getGame()->useRendererRuntime($runtime);
+  $frames = [];
+  \Ichiloto\Engine\Diagnostics\LatencyTrace::configure(static function (array $row) use (&$frames): void {
+    if ($row['stage'] === 'presentation.frame.queued') { $frames[] = $row; }
+  });
+  try {
+    $runtime->start('Battle frame trace', 135, 36);
+    $runtime->present($scene);
+    expect($frames)->toHaveCount(1)
+      ->and($frames[0]['composition'])->toMatchArray(['battle' => $battle->entryExecutionId, 'command_tick' => $tick,
+        'impact_tick' => $plan->impactFrame, 'source_frame' => null, 'target_frame' => 2])
+      ->and($playback->session->currentFrame)->toBe($tick);
+  } finally {
+    \Ichiloto\Engine\Diagnostics\LatencyTrace::configure();
+    $runtime->shutdown();
+  }
+});

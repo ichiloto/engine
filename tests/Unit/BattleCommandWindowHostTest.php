@@ -191,3 +191,139 @@ it('preserves the existing warm command clock across resource decisions and larg
     }
   } finally { $runner?->dispose(); $scene?->release(); $clockLease->close(); }
 })->with([1 / 60, .37, 30.0]);
+
+it('presents the resolved hit while the following drawing waits and promotes it only on clock advance', function () {
+  $clock = new ManualRuntimeClock();
+  $lease = \Tests\Support\DeclaredRuntimeClock::lease($clock);
+  $runner = null;
+  try {
+    [, $context] = createTargetExecutionFixture(false, true, $this->createStub(AudioManager::class));
+    $root = createTestDirectory('contact-before-wait');
+    $effect = createWindowHostEffect($root, 'burst.png', 1);
+    $leases = new AssetHoldLeases();
+    $leases->startSession(true);
+    $stream = null;
+    $context->ui->createResources = static function ($playback, float $start) use ($root, $leases, &$stream) {
+      return $stream = new BattleCommandResourceStream($playback, $leases, $root,
+        static fn(): array => [], static fn(): array => [], static fn(): bool => false, new AssetHoldPrefetch($leases), $start);
+    };
+    $resolved = 0;
+    $runner = new BattleCommandRunner($context, $context->partyRoster->battlers[0], [], null, '',
+      new BattleTurnTimings(.1, .1, .1, .1, .1, .1, .1), null, $effect,
+      function () use (&$resolved): void { $resolved++; }, static fn(): array => [], static function (): void {});
+    $runner->begin();
+    replyAssetWindow($leases, $stream->getPendingRequests());
+    $runner->update(0);
+    $playback = $runner->playback;
+    $afterHit = $playback->plan->getCommandFrameForAuthoredFrame('target', 2);
+    replyAssetWindow($leases, $stream->getPendingRequests());
+    $clock->seconds = $playback->getElapsedSecondsAtFrame($afterHit + 1);
+    $runner->update($clock->seconds);
+    $contact = $stream->getCurrentRequests();
+    $incoming = $stream->getPendingRequests();
+    expect($resolved)->toBe(1)->and($contact[0]->resource->sourceRect->x)->toBe(8)
+      ->and($incoming[0]->resource->sourceRect->x)->toBe(16)
+      ->and($playback->session->currentFrame)->toBe($afterHit - 1)
+      ->and($context->ui->canPresentCommandFrame())->toBeTrue();
+    replyAssetWindow($leases, $incoming);
+    expect($context->ui->canPresentCommandFrame())->toBeTrue()
+      ->and($stream->getCurrentRequests())->toBe($contact)
+      ->and($stream->getPendingRequests())->toBe($incoming);
+    $clock->seconds += 1;
+    $runner->update(1);
+    expect($stream->getCurrentRequests())->toBe($incoming)
+      ->and($playback->session->currentFrame)->toBe($afterHit)->and($resolved)->toBe(1);
+  } finally {
+    $runner?->dispose();
+    $lease->close();
+  }
+  expect($leases->getDesiredRequests())->toBeEmpty();
+});
+
+it('shows stage transitions crossed by a slow update and spends the remaining active time on the next update', function (string $lane, bool $palette) {
+  $clock = new ManualRuntimeClock();
+  $lease = \Tests\Support\DeclaredRuntimeClock::lease($clock);
+  $runner = $scene = null;
+  try {
+    [, $context] = createTargetExecutionFixture(false, true, $this->createStub(AudioManager::class));
+    $root = createTestDirectory('stage-boundaries');
+    $effect = createWindowHostEffect($root, 'cut.png', 3);
+    $effect->defaults['stage'] = ['canvas' => ['width' => 400, 'height' => 300], 'startFrame' => 1, 'restoreFrame' => 3,
+      'restFrame' => 1, 'camera' => [['id' => 'initial', 'frame' => 0, 'focus' => ['x' => 200, 'y' => 150], 'zoom' => 1]]];
+    if ($palette) {
+      unset($effect->defaults['stage']);
+      foreach ([[1, 2], [3, 3]] as [$from, $to]) {
+        $effect->playbackSegments[] = ['layer' => 'field-color', 'startFrame' => $from, 'endFrame' => $to,
+          'drawCommands' => [['trackId' => 'treatment', 'payload' => ['field' => null, 'battlers' => null, 'effects' => []]]]];
+      }
+    }
+    if ($lane === 'source') { $effect->cueSchedule = []; }
+    $leases = new AssetHoldLeases();
+    $leases->startSession(true);
+    $scene = new \Ichiloto\Engine\Rendering\Assets\AssetHoldScope($leases,
+      \Ichiloto\Engine\Battle\Presentation\BattleEffectResources::collectTimelineResources($effect, $root));
+    replyAssetWindow($leases, $scene->getRequests());
+    $context->ui->createResources = static fn($playback, float $start) => new BattleCommandResourceStream($playback, $leases, $root,
+      static fn(): array => [], fn(): array => $scene->getRequests(), static fn(): bool => false, new AssetHoldPrefetch($leases), $start);
+    $resolved = 0;
+    $runner = new BattleCommandRunner($context, $context->partyRoster->battlers[0], [], null, '',
+      new BattleTurnTimings(.1, .1, .1, .1, .4, .4, .4), $lane === 'source' ? $effect : null, $lane === 'target' ? $effect : null,
+      function () use (&$resolved): void { $resolved++; }, static fn(): array => [], static function (): void {});
+    $runner->begin();
+    $playback = $runner->playback;
+    $plan = $playback->plan;
+    $jump = $playback->getElapsedSecondsAtFrame($plan->getCommandFrameForAuthoredFrame($lane, 3) + 11);
+    $clock->seconds += $jump;
+    $runner->update($jump);
+    foreach ([1, 2, 3] as $sample) {
+      expect($plan->getAuthoredFrameAtCommandFrame($lane, $playback->session->currentFrame))->toBe($sample)
+        ->and($context->ui->canPresentCommandFrame())->toBeTrue()
+        ->and($resolved)->toBe((int)($lane === 'target' && $sample === 3));
+      $runner->update(0);
+      expect($plan->getAuthoredFrameAtCommandFrame($lane, $playback->session->currentFrame))->toBe($sample);
+      $clock->seconds += .01;
+      $runner->update(.01);
+    }
+    $this->assertEqualsWithDelta($jump + .03, $playback->elapsedSeconds, 1e-12);
+    $clock->seconds += 2;
+    $runner->update(2);
+    expect($resolved)->toBe(1)->and($playback->isCompleted)->toBeTrue();
+  } finally {
+    $runner?->dispose();
+    $scene?->release();
+    $lease->close();
+  }
+  expect($leases->getDesiredRequests())->toBeEmpty();
+})->with(['source stage' => ['source', false], 'target stage' => ['target', false], 'field palette' => ['target', true]]);
+
+it('reads a consistent picture during one command update and checks the next update afresh', function () {
+  [, $context] = createTargetExecutionFixture(false, true, $this->createStub(AudioManager::class));
+  $root = createTestDirectory('command-picture-revision');
+  $effect = createWindowHostEffect($root, 'action.png', 3);
+  $leases = new AssetHoldLeases();
+  $leases->startSession(true);
+  $reading = false;
+  $widths = [];
+  $share = static function () use ($root, &$reading, &$widths): array {
+    if ($reading) {
+      $widths[] = \Ichiloto\Engine\Rendering\Sprites\PngAssetPreflight::inspect($root, 'action.png')['width'];
+      if (count($widths) === 1) { \Tests\Support\Rendering\writeTestPng($root . '/action.png', 64, 8); }
+    }
+    return [];
+  };
+  $context->ui->createResources = static fn($playback, float $start) => new BattleCommandResourceStream(
+    $playback, $leases, $root, static fn(): array => [], $share, static fn(): bool => false,
+    new AssetHoldPrefetch($leases), $start);
+  $runner = new BattleCommandRunner($context, $context->partyRoster->battlers[0], [], null, '',
+    new BattleTurnTimings(.1, .1, .1, .1, .1, .1, .1), null, $effect,
+    static function (): void {}, static fn(): array => [], static function (): void {});
+  try {
+    $runner->begin();
+    replyAssetWindow($leases, $leases->getDesiredRequests());
+    $reading = true;
+    $runner->update(1 / 60);
+    expect(count($widths))->toBeGreaterThan(1)->and(array_unique($widths))->toBe([32]);
+    $runner->update(1 / 60);
+    expect(end($widths))->toBe(64);
+  } finally { $runner->dispose(); }
+});

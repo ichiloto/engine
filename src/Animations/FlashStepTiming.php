@@ -12,7 +12,8 @@ final readonly class FlashStepTiming
 {
   public function __construct(public int $fps, public int $guardFrames, public int $advanceFrames,
     public int $holdFrames, public int $returnFrames, public int $settleFrames, public int $echoes,
-    public bool $overlapEffectTail = false, public bool $placeTransitOnPoseKeys = false, public ?FlashStepWake $wake = null)
+    public bool $overlapEffectTail = false, public bool $placeTransitOnPoseKeys = false, public ?FlashStepWake $wake = null,
+    public bool $useTargetTimelineClock = false)
   {
     if ($fps < 1 || $fps > 120 || $echoes < 0 || $echoes > 3
       || array_any([$guardFrames, $advanceFrames, $holdFrames, $returnFrames, $settleFrames],
@@ -24,7 +25,7 @@ final readonly class FlashStepTiming
   public static function fromArray(mixed $data): self
   {
     $fields = ['fps', 'guardFrames', 'advanceFrames', 'holdFrames', 'returnFrames', 'settleFrames', 'echoes'];
-    $flags = ['overlapEffectTail', 'placeTransitOnPoseKeys'];
+    $flags = ['overlapEffectTail', 'placeTransitOnPoseKeys', 'useTargetTimelineClock'];
     if (!is_array($data) || array_diff(array_keys($data), [...$fields, ...$flags, 'wake']) !== []
       || !array_all($fields, static fn(string $field): bool => is_int($data[$field] ?? null))
       || !array_all($flags, static fn(string $flag): bool => !array_key_exists($flag, $data) || is_bool($data[$flag]))) {
@@ -33,7 +34,8 @@ final readonly class FlashStepTiming
     return new self(...array_map(static fn(string $field): int => $data[$field], $fields),
       overlapEffectTail: $data['overlapEffectTail'] ?? false,
       placeTransitOnPoseKeys: $data['placeTransitOnPoseKeys'] ?? false,
-      wake: array_key_exists('wake', $data) ? FlashStepWake::fromArray($data['wake']) : null);
+      wake: array_key_exists('wake', $data) ? FlashStepWake::fromArray($data['wake']) : null,
+      useTargetTimelineClock: $data['useTargetTimelineClock'] ?? false);
   }
 
   public function toArray(): array

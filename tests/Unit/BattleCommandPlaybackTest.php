@@ -98,6 +98,41 @@ it('plays a target effect across flash-step return and settle without extending 
     ->and($playback->getActiveSegments())->toBe([]);
 });
 
+it('holds the planted flash-step pose for its authored frame at a late impact', function (bool $overlapEffectTail) {
+  $timing = new \Ichiloto\Engine\Animations\FlashStepTiming(24, 20, 3, 10, 3, 7, 2,
+    overlapEffectTail: $overlapEffectTail, placeTransitOnPoseKeys: true);
+  $pose = new \Ichiloto\Engine\Battle\Presentation\BattlerPose('fixture.png', columns: 3, frames: [1],
+    fps: 24, loop: false, impactFrame: 0, entryFrames: [0], exitFrames: [2]);
+  $travel = new \Ichiloto\Engine\Battle\Presentation\BattleTravelPlan([[0, 0], [300, 0]], 300, 0, 1, 600, 900);
+  $effect = new CompiledEffectTimeline('flash', '', fps: 24,
+    cueSchedule: $overlapEffectTail ? [['id' => 'contact', 'type' => 'applyEffect', 'frame' => 16, 'payload' => []]] : [],
+    defaults: ['lengthFrames' => $overlapEffectTail ? 24 : 16]);
+  $plan = new BattleCommandTimeline(new BattleTurnTimings(.1, .1, .1, .1, .5, .1, .1),
+    target: $effect, travel: $travel, actionPoseOverride: $pose, flashStep: $timing,
+    targetImpactSeconds: $overlapEffectTail ? null : 16 / 24);
+  $actor = new Character('Synthetic', 1, new Stats(currentHp: 100, totalHp: 100));
+  $hits = 0;
+  $playback = new BattleCommandPlayback($plan, $actor, [], BattlePoseRole::ATTACK,
+    function () use (&$hits): void { $hits++; }, static fn() => null);
+
+  $playback->begin();
+  $playback->update(194 / 120);
+  expect($hits)->toBe(0);
+  $playback->update(1 / 120);
+  expect($plan->impactFrame)->toBe(195)
+    ->and($hits)->toBe(1)
+    ->and($playback->getTravelOffset()->x)->toEqual(300.0)
+    ->and($playback->getPoseSequence($actor, BattlePoseRole::ATTACK)->value)->toBe('main');
+  $playback->update(4 / 120);
+  expect($playback->getTravelOffset()->x)->toEqual(300.0)
+    ->and($playback->getPoseSequence($actor, BattlePoseRole::ATTACK)->value)->toBe('main');
+  $playback->update(1 / 120);
+  expect($plan->phases['return']['start'])->toBe(200)
+    ->and($playback->getPoseSequence($actor, BattlePoseRole::ATTACK)->value)->toBe('exit');
+  $playback->update(1);
+  expect($playback->getTravelOffset()->x)->toEqual(0.0)->and($hits)->toBe(1);
+})->with(['overlapping effect tail' => [true], 'impact at effect end' => [false]]);
+
 it('holds each flash-step transit key at an interior route sample in both directions', function () {
   $timing = new \Ichiloto\Engine\Animations\FlashStepTiming(24, 20, 3, 10, 3, 7, 2, placeTransitOnPoseKeys: true);
   $pose = new \Ichiloto\Engine\Battle\Presentation\BattlerPose('fixture.png', columns: 4, frames: [3],
@@ -275,6 +310,70 @@ it('never fires non-divisor cadence impact or sound cues before their authored b
   $playback->update(10);
   expect($hits)->toBe(1)->and($cues)->toHaveCount(1)->and($playback->isCompleted)->toBeTrue();
 })->with([false, true]);
+
+it('plays a staged flash step entirely on the target clock with shared release and impact boundaries', function (string $mode) {
+  $terminal = $mode === 'terminal';
+  $moving = $mode === 'graphical';
+  $step = new \Ichiloto\Engine\Animations\FlashStepTiming(24, 77, 7, 63, 8, 13, 2, useTargetTimelineClock: true);
+  $effect = new CompiledEffectTimeline('staged-step', '', fps: 24, defaults: [
+    'lengthFrames' => 168, 'effectTiming' => ['mode' => 'arena', 'frame' => 129],
+    ...($terminal ? [] : ['stage' => [
+      'canvas' => ['width' => 400, 'height' => 300], 'startFrame' => 0, 'restoreFrame' => 118,
+      'camera' => [['id' => 'wide', 'frame' => 0, 'focus' => ['x' => 200, 'y' => 150], 'zoom' => 1]],
+    ]]),
+  ]);
+  $pose = new \Ichiloto\Engine\Battle\Presentation\BattlerPose('fixture.png', columns: 4, frames: [1],
+    fps: 24, loop: false, impactFrame: 0, entryFrames: [0], exitFrames: [2], guardFrame: 3);
+  $travel = new \Ichiloto\Engine\Battle\Presentation\BattleTravelPlan([[0, 0], [300, 0]], 200, 0, 1, 600, 900);
+  $plan = new BattleCommandTimeline(new BattleTurnTimings(.2, .3, .4, .5, .6, .7, .8), target: $effect,
+    travel: $moving ? $travel : null, actionPoseOverride: $terminal ? null : $pose, flashStep: $moving ? $step : null,
+    targetClockFlashStep: $step);
+  $actor = new Character('Synthetic', 1, new Stats(currentHp: 100, totalHp: 100));
+  $role = BattlePoseRole::ATTACK;
+  $hits = 0;
+  $playback = new BattleCommandPlayback($plan, $actor, [], $role,
+    function () use (&$hits): void { $hits++; }, static fn() => null);
+  expect($plan->timeline->defaults['lengthFrames'])->toBe(840)
+    ->and($plan->getCommandFrameForAuthoredFrame('target', 129))->toBe(645)
+    ->and($plan->getAuthoredFrameAtCommandFrame('target', 839))->toBe(167)
+    ->and($plan->getCinematicReturnFrames())->toBe($terminal ? [] : [590]);
+  foreach ([0 => 'guard', 385 => 'advance', 420 => 'target', 590 => 'target',
+    645 => 'target', 734 => 'target', 735 => 'return', 775 => 'idle', 839 => 'idle'] as $frame => $phase) {
+    $sample = $playback->createPresentationSample($frame);
+    expect($sample->getFlashStepPhase())->toBe($phase);
+    if (!$moving) { expect($sample->getAdvanceFraction())->toBe(0.0); }
+  }
+  if ($moving) {
+    expect($playback->createPresentationSample(590)->getTravelOffset()->x)->toEqual(300.0)
+      ->and($playback->createPresentationSample(645)->getPoseSequence($actor, $role)->value)->toBe('main')
+      ->and($playback->createPresentationSample(735)->getPoseSequence($actor, $role)->value)->toBe('exit')
+      ->and($playback->createPresentationSample(775)->getTravelOffset()->x)->toEqual(0.0)
+      ->and($playback->createPresentationSample(775)->getPoseRole($actor))->toBe(BattlePoseRole::IDLE);
+  }
+  $playback->begin();
+  $playback->update(644 / 120);
+  expect($hits)->toBe(0);
+  $playback->update(1 / 120);
+  expect($hits)->toBe(1)->and($playback->isCompleted)->toBeFalse();
+  $playback->update(195 / 120);
+  expect($hits)->toBe(1)->and($playback->isCompleted)->toBeTrue();
+})->with(['graphical', 'reduced', 'terminal']);
+
+it('checks recorded hit feedback against the staged actor return boundary', function (int $lastFrame) {
+  $step = new \Ichiloto\Engine\Animations\FlashStepTiming(24, 77, 7, 63, 8, 13, 0,
+    useTargetTimelineClock: true);
+  $effect = new CompiledEffectTimeline('staged-hit-feedback', '', fps: 24, defaults: [
+    'lengthFrames' => 168, 'effectTiming' => ['mode' => 'arena', 'frame' => 129],
+    'hitFeedbackFrames' => [129, $lastFrame],
+  ]);
+  $build = static fn() => new BattleCommandTimeline(new BattleTurnTimings(.2, .3, .4, .5, .6, .7, .8),
+    target: $effect, targetClockFlashStep: $step);
+  if ($lastFrame === 146) {
+    expect($build()->hitFeedbackFrames)->toBe([645, 730]);
+  } else {
+    expect($build)->toThrow(InvalidArgumentException::class, 'finish before return');
+  }
+})->with([146, 147]);
 
 it('honors authored speed for exclusive effect frames and preserves skipped rest art', function (int $fps, float $speed) {
   $effect = new CompiledEffectTimeline('speed', '', fps: $fps, playbackSegments: array_map(

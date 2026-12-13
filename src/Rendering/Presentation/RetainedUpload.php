@@ -30,7 +30,10 @@ final class RetainedUpload
     private bool $isFinalChunk = false;
     private int $index = 0;
 
-    /** @param list<array<string, mixed>|RetainedWorldUpload> $operations */
+    /**
+     * @param list<array<string, mixed>|RetainedWorldUpload> $operations
+     * @param array<string, scalar|null> $trace Local diagnostic context, never sent to the renderer.
+     */
     public function __construct(
         array $operations,
         public readonly int $frame,
@@ -40,6 +43,7 @@ final class RetainedUpload
         public readonly array $values,
         public readonly array $textRows,
         public readonly ?PresentationWorld $world,
+        public readonly array $trace = [],
     ) {
         // Removals go first, in their order, then everything else in its order. A receiver checks its
         // limits (text layers, labels) on every staged packet, so a transaction split across packets must

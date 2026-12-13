@@ -11,6 +11,7 @@ use Ichiloto\Engine\Battle\Presentation\BattlerArtwork;
 use Ichiloto\Engine\Rendering\Sprites\PngAssetBounds;
 use Ichiloto\Engine\Rendering\Sprites\PngAssetFactsCache;
 use Ichiloto\Engine\Core\Game;
+use Ichiloto\Engine\Diagnostics\LatencyTrace;
 use Ichiloto\Engine\Entities\Character;
 use Ichiloto\Engine\Entities\Party;
 use Ichiloto\Engine\Entities\Stats;
@@ -47,6 +48,8 @@ use Tests\Support\Rendering\RetainedFrameState;
 
 require_once __DIR__ . '/../Support/Input/FakeRendererTransport.php';
 require_once __DIR__ . '/../Support/Rendering/RetainedFrameState.php';
+require_once __DIR__ . '/../Support/Rendering/AssetWindowFeedback.php';
+require_once __DIR__ . '/../Support/Rendering/GraphicalSpriteFixtures.php';
 require_once __DIR__ . '/../Fixtures/Rendering/ScreenTransitions.php';
 
 final class EntryGameFixture extends Game
@@ -230,6 +233,7 @@ beforeEach(function () {
 });
 
 afterEach(function () {
+  LatencyTrace::configure();
   try { $this->manager->stop(); } finally { $this->runtime->shutdown(); }
   unlink($this->root . '/' . ScreenTransitionCatalog::FILE);
   rmdir($this->root . '/Data/Presentation'); rmdir($this->root . '/Data'); rmdir($this->root);
@@ -241,11 +245,17 @@ afterEach(function () {
 it('retains the actual outgoing view and masks the prepared incoming battle before starting combat', function () {
   $this->manager->loadBattleScene($this->party, $this->troop);
   expect($this->manager->currentScene)->toBe($this->field)->and($this->manager->hasSceneTransition())->toBeTrue();
-  $this->manager->advance(30);
+  $this->manager->advance(.20);
   $this->runtime->present($this->field);
   $outgoing = RetainedFrameState::getLatestFrame($this->transport->sent);
   expect($outgoing['textLayers'][0]['runs'][0]['text'])->toStartWith('Actual field composition')
-    ->and($outgoing['canvas']['composites'][0]['operations'][0]['masks'])->toBe([])
+    ->and($outgoing['canvas']['composites'][0]['operations'][0]['masks'])->not->toBeEmpty();
+  $this->manager->advance(30);
+  $this->runtime->present($this->field);
+  $covered = RetainedFrameState::getLatestFrame($this->transport->sent);
+  expect($covered['textLayers'])->toBe([])
+    ->and($covered['canvas']['composites'][0]['operations'][0]['masks'])->toBe([])
+    ->and($covered['canvas']['composites'][0]['operations'][0]['opacity'])->toBe(1.0)
     ->and($this->game->engine->starts)->toBe(0)->and($this->field->updates)->toBe(0);
   $this->manager->advance(.08);
   $this->runtime->present($this->manager->currentScene);
@@ -324,10 +334,15 @@ it('rebuilds each encounter and releases its cover before returning to the same 
     if ($mode === 'normal') {
       expect($this->manager->currentScene)->toBe($this->field)
         ->and($this->game->engine->starts)->toBe($encounter - 1);
+      $this->manager->advance(.20);
+      $this->runtime->present($this->field);
+      $outgoing = RetainedFrameState::getLatestFrame($this->transport->sent);
+      expect($outgoing['textLayers'][0]['runs'][0]['text'])->toStartWith($this->field->content);
       $this->manager->advance(1);
       $this->runtime->present($this->field);
       $covered = RetainedFrameState::getLatestFrame($this->transport->sent);
-      expect($covered['textLayers'][0]['runs'][0]['text'])->toStartWith($this->field->content);
+      expect($covered['textLayers'])->toBe([])
+        ->and($covered['canvas']['composites'][0]['operations'][0]['opacity'])->toBe(1.0);
       $this->manager->advance(.08);
       $this->runtime->present($this->battle);
       $incoming = RetainedFrameState::getLatestFrame($this->transport->sent);
@@ -508,23 +523,33 @@ it('owns cold sprite preparation from encounter request to graphical swap', func
 })->with(['cover' => [true], 'direct' => [false]]);
 
 
+function startEntryAssetHoldRenderer(object $fixture): void
+{
+  $fixture->runtime->shutdown();
+  new ReflectionProperty(Game::class, 'rendererRuntime')->setValue($fixture->game, null);
+  $fixture->transport = new FakeRendererTransport();
+  $fixture->transport->acknowledgeFrames = true;
+  $capabilities = ['graphical_canvas', 'canvas_compositing', 'canvas_overlay', 'window_activation', 'asset_holds',
+    'sprite_source_rect', 'canvas_clip_opacity', 'canvas_glyph_effects'];
+  $fixture->transport->onStart = static function ($peer) use ($capabilities): void {
+    $peer->batches = [[RendererEvent::fromJson(json_encode(['protocol' => 2, 'type' => 'ready',
+      'capabilities' => $capabilities], JSON_THROW_ON_ERROR))]];
+  };
+  $fixture->runtime = new RendererRuntime(new RendererRuntimeConfig(new RendererProcessConfig(['fixture']), $fixture->root,
+    requiredCapabilities: $capabilities), $fixture->transport);
+  $fixture->game->useRendererRuntime($fixture->runtime);
+  $fixture->runtime->start('Silent fixture', 135, 36);
+  $fixture->manager->render();
+  $fixture->runtime->present($fixture->field);
+}
+
 it('declares incoming battle assets on the next update and keeps the view and combat held until confirmation',
   function (bool $cover, bool $cancel) {
-    $this->runtime->shutdown();
-    new ReflectionProperty(Game::class, 'rendererRuntime')->setValue($this->game, null);
-    $this->transport = new FakeRendererTransport();
-    $this->transport->acknowledgeFrames = true;
-    $capabilities = ['graphical_canvas', 'canvas_compositing', 'canvas_overlay', 'window_activation', 'asset_holds'];
-    $this->transport->onStart = static function ($peer) use ($capabilities): void {
-      $peer->batches = [[RendererEvent::fromJson(json_encode(['protocol' => 2, 'type' => 'ready',
-        'capabilities' => $capabilities], JSON_THROW_ON_ERROR))]];
-    };
-    $this->runtime = new RendererRuntime(new RendererRuntimeConfig(new RendererProcessConfig(['fixture']), $this->root,
-      requiredCapabilities: $capabilities), $this->transport);
-    $this->game->useRendererRuntime($this->runtime);
-    $this->runtime->start('Silent fixture', 135, 36);
-    $this->manager->render();
-    $this->runtime->present($this->field);
+    $entry = [];
+    LatencyTrace::configure(static function (array $record) use (&$entry): void {
+      if (str_starts_with($record['stage'], 'battle.entry.')) { $entry[] = $record; }
+    });
+    startEntryAssetHoldRenderer($this);
     $this->battle->requiredEntryAsset = 'entry-test.png';
     ConfigStore::get(ProjectConfig::class)->set('ui.transitions.battle', $cover);
     $this->manager->loadBattleScene($this->party, $this->troop);
@@ -544,6 +569,7 @@ it('declares incoming battle assets on the next update and keeps the view and co
       expect($this->manager->hasSceneTransition())->toBeFalse()
         ->and($this->runtime->assetHolds->getDesiredRequests())->toBe([])
         ->and($this->game->engine->starts)->toBe(0);
+      expect(array_column($entry, 'stage'))->toBe(['battle.entry.configure', 'battle.entry.scene_attached']);
       return;
     }
     $this->manager->advance(.08);
@@ -561,7 +587,62 @@ it('declares incoming battle assets on the next update and keeps the view and co
     $this->manager->advance(1);
     expect($this->battle->state)->toBeInstanceOf(BattleRunState::class)
       ->and($this->game->engine->starts)->toBe(1);
+    expect(array_column($entry, 'stage'))->toBe(['battle.entry.configure', 'battle.entry.scene_attached',
+      'battle.entry.holds_declared', 'battle.entry.holds_ready', 'battle.entry.combat_released'])
+      ->and(array_unique(array_column($entry, 'battle')))->toBe([$this->battle->config->entryExecutionId]);
   })->with(['covered' => [true, false], 'direct' => [false, false], 'cancelled' => [true, true]]);
+
+it('sends the resolved arena before scene attachment and only promotes usable early holds', function (string $outcome) {
+  startEntryAssetHoldRenderer($this);
+  $catalog = $this->root . '/Data/Presentation/battle.php';
+  $arena = $this->root . '/entry-arena.png';
+  $config = <<<'PHP'
+  <?php
+  use Ichiloto\Engine\Battle\Presentation\{BattleArenaDefinition, BattleCanvasLayout, BattlePresentationCatalog};
+  use Ichiloto\Engine\Rendering\Presentation\Canvas\{CanvasImage, CanvasRectangle};
+  return new BattlePresentationCatalog([
+    'default' => new BattleArenaDefinition('Default', new CanvasImage('default', 'unused.png', new CanvasRectangle(0, 0, 1350, 720)),
+      variants: ['woodland' => 'woodland']),
+    'woodland' => new BattleArenaDefinition('Woodland', new CanvasImage('woodland', 'entry-arena.png', new CanvasRectangle(0, 0, 1350, 720))),
+  ], [], [], new BattleCanvasLayout(1350, 720), defaultArena: 'default');
+  PHP;
+  file_put_contents($catalog, $config);
+  \Tests\Support\Rendering\writeTestPng($arena, 8, 8);
+  $this->battle->requiredEntryAsset = 'entry-test.png';
+  try {
+    $this->manager->loadBattleScene($this->party, $this->troop, extraSettings: ['battleTerrain' => 'woodland']);
+    $this->runtime->present($this->field);
+    $requests = $this->runtime->assetHolds->getDesiredRequests();
+    expect($requests)->toHaveCount(1)->and($requests[0]->resource->asset)->toBe('entry-arena.png')
+      ->and($this->manager->currentScene)->toBe($this->field)->and($this->game->engine->starts)->toBe(0);
+    $early = $requests[0];
+    $operations = array_merge(...array_map(static fn($message) => $message->payload['operations'] ?? [], $this->transport->sent));
+    expect($operations)->toContain($early->createPutOperation());
+    replyAssetWindow($this->runtime->assetHolds, [$early], $outcome === 'refused' ? 'refused' : 'held');
+    if ($outcome === 'cancelled') {
+      $this->manager->loadScene(EntryOtherFixture::class);
+      expect($this->runtime->assetHolds->getDesiredRequests())->toBe([])
+        ->and($this->game->engine->starts)->toBe(0);
+      return;
+    }
+    if ($outcome === 'changed') { \Tests\Support\Rendering\writeTestPng($arena, 9, 8); }
+    for ($tick = 0; $tick < 6; $tick++) { $this->manager->advance(1); }
+    $requests = $this->battle->getBattleResourceRequests();
+    $owned = array_find($requests, static fn($request) => $request->resource->asset === 'entry-arena.png');
+    expect($owned)->not->toBeNull()
+      ->and($owned === $early)->toBe($outcome === 'ready')
+      ->and($this->runtime->assetHolds->getDesiredRequests())->toEqual($requests)
+      ->and($this->battle->canPresentSceneFrame())->toBeFalse()
+      ->and($this->game->engine->starts)->toBe(0);
+    replyAssetWindow($this->runtime->assetHolds, $requests);
+    $this->manager->advance(1);
+    $this->manager->advance(1);
+    expect($this->game->engine->starts)->toBe(1);
+  } finally {
+    unlink($arena);
+    unlink($catalog);
+  }
+})->with(['ready', 'refused', 'changed', 'cancelled']);
 
 
 it('restages a changed presentation while the field still owns the transition', function () {

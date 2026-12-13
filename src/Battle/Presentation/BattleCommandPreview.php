@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Ichiloto\Engine\Battle\Presentation;
 
+use Ichiloto\Engine\Animations\ActionMovement;
 use Ichiloto\Engine\Animations\Timelines\EffectGroundSpan;
 use Ichiloto\Engine\Animations\Timelines\EffectPlaybackTiming;
 use Ichiloto\Engine\Animations\Timelines\EffectPresentation;
@@ -99,7 +100,9 @@ final class BattleCommandPreview
       intdiv(PresentationCanvas::DEFAULT_WIDTH, $this->terminal->width),
       intdiv(PresentationCanvas::DEFAULT_HEIGHT, $this->terminal->height)));
     $toPreviewCue = fn(array $cue): array => [...$cue, 'frame' => $this->getPlaybackFrame($cue['frame'], $reducedMotion)];
-    return new BattleCommandPreviewFrame($frame, $playback->phase, $canvas,
+    $phase = $this->showsStagedMovement($reducedMotion)
+      ? self::getStagedMovementLabel($playback->getFlashStepPhase()) : $playback->phase;
+    return new BattleCommandPreviewFrame($frame, $phase, $canvas,
       $lines,
       array_map($toPreviewCue, $playback->session->getCuesAt()), array_map($toPreviewCue, $cues),
       $playback->presentationFailure === null ? [] : [$playback->presentationFailure->getMessage()],
@@ -161,6 +164,13 @@ final class BattleCommandPreview
 
   public function getPlaybackPhases(bool $reducedMotion = false): array
   {
+    if ($this->showsStagedMovement($reducedMotion)) {
+      $phases = [];
+      foreach ($this->plan->targetClockFlashWindows as $name => $window) {
+        if ($window['length'] > 0) { $phases[self::getStagedMovementLabel($name)] = $window; }
+      }
+      return $phases;
+    }
     if ($this->getTimingPlayback($reducedMotion) === null) { return $this->plan->phases; }
     $phases = [];
     foreach ($this->plan->phases as $name => $range) {
@@ -170,6 +180,17 @@ final class BattleCommandPreview
       $phases[$name] = ['start' => $start, 'length' => $end - $start];
     }
     return $phases;
+  }
+
+  private function showsStagedMovement(bool $reducedMotion): bool
+  {
+    return !$reducedMotion && $this->graphical !== null && $this->plan->flashStep !== null
+      && $this->plan->targetClockFlashWindows !== [];
+  }
+
+  private static function getStagedMovementLabel(string $phase): string
+  {
+    return $phase === 'target' ? 'hold' : $phase;
   }
 
   private static function getFrameBoundary(float $seconds): int
@@ -195,8 +216,11 @@ final class BattleCommandPreview
     // Traversal preserves phase/cue order, but its callbacks have no game or audio side effects.
     $playback = new BattleCommandPlayback($this->plan, $this->actor, $this->targets, $this->pose,
       static function (): void {}, $cueSink);
-    if ($this->plan->travel !== null && !$this->plan->travel->isPossible) {
-      $playback->recordPresentationFailure(new \RuntimeException('Battle run-to-target could not reach contact: ' . $this->plan->travel->failure->value));
+    if (($failure = $this->plan->travel?->failure) !== null) {
+      $message = $this->plan->movement === ActionMovement::FLASH_STEP_PAST_TARGET
+        ? 'Battle flash step could not land and return past the selected target: '
+        : 'Battle run-to-target could not reach contact: ';
+      $playback->recordPresentationFailure(new \RuntimeException($message . $failure->value));
     }
     $this->graphical?->bindCommandPosePoints($playback, $reducedMotion, 0);
     $this->terminal->bindCommandCapture($playback, $reducedMotion);

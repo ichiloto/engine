@@ -452,3 +452,19 @@ it('protects what a stage image paints when its retained source crosses the canv
     ->and($canvas->getOverlayProtection())->toEqual([$image->getPaintBounds()]);
   foreach ($canvas->getOverlayProtection() as $area) { $area->assertWithin(640, 360); }
 })->with(['retained behind the viewport clip' => true, 'cropped at the edge' => false]);
+
+it('samples stage drawings on the content clock and preserves full-lane inspection', function () {
+  $data = makeBattleActionStageSource('source.png');
+  $data['tracks'][0]['keyframes'] = [['frame' => 1, 'duration' => 2], ['frame' => 3, 'duration' => 3]];
+  $effect = $this->validator->compile('stage-clock', $data, forBattle: true);
+  $plan = new BattleCommandTimeline(new BattleTurnTimings(.1, .2, .1, .1, .1, .1, .1), source: $effect);
+  $tick = $plan->getCommandFrameForAuthoredFrame('source', 2);
+  foreach ([false, true, false] as $reduced) {
+    $stage = $plan->getCinematicStageFrame($tick, $reduced);
+    $all = $plan->getCinematicStageSegments($tick, $reduced);
+    $sample = $plan->getCinematicStageSegments($tick, $reduced, $stage->contentFrame);
+    expect(array_column($all, 'startFrame'))->toBe([1, 3])
+      ->and(array_column($sample, 'startFrame'))->toBe([$reduced ? 3 : 1])
+      ->and($plan->getCinematicStageSegments($tick, $reduced))->toBe($all);
+  }
+});

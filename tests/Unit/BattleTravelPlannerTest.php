@@ -1,7 +1,10 @@
 <?php
 
 use Ichiloto\Engine\Battle\Presentation\BattleFormationClearance;
+use Ichiloto\Engine\Battle\Presentation\BattleGroundBand;
+use Ichiloto\Engine\Battle\Presentation\BattleRectangleRoute;
 use Ichiloto\Engine\Battle\Presentation\BattleTravelFailure;
+use Ichiloto\Engine\Battle\Presentation\BattleTravelLandingSelection;
 use Ichiloto\Engine\Battle\Presentation\BattleTravelPlan;
 use Ichiloto\Engine\Battle\Presentation\BattleTravelPlanner;
 use Ichiloto\Engine\Battle\Presentation\BattleTravelSubject;
@@ -56,6 +59,100 @@ it('lands the exact strike on the near edge of current small and large target bo
   expectTravelPoint($plan->getPositionAtProgress(0, returning: true), $edge - $sign * 60, 250);
   expectTravelPoint($plan->getPositionAtProgress(1, returning: true), $source->footX, 250);
 })->with([true, false])->with([40.0, 240.0]);
+
+it('lands past the selected target with clearance while retaining its strike point and the return route', function (bool $left) {
+  $arena = new CanvasRectangle(0, 0, 800, 400);
+  $source = createTravelSubject($left ? 700 : 100, 260);
+  $target = createTravelSubject(400, 250, 160, 100);
+  $strikePoint = new Vector2(405, 190);
+  $plan = BattleTravelPlanner::plan($source, $target, $arena, new Vector2(80, -40),
+    strikePoint: $strikePoint, landing: new BattleTravelLandingSelection([], [], new BattleGroundBand(200, 350), $source->body));
+  $sign = $left ? -1 : 1;
+  expectTravelClear($plan, $source, $arena, [$target->footing]);
+  $landing = $plan->getPositionAtProgress(1);
+  expect($sign * ($landing->x - $target->footX))->toBeGreaterThan(0)
+    ->and($landing->y)->toBe($target->footY)
+    ->and($plan->facingSign)->toBe($sign)
+    ->and([$plan->contactX, $plan->contactY])->toBe([$strikePoint->x, $strikePoint->y]);
+})->with([true, false]);
+
+it('finds a clear depth edge when the target has insufficient room directly behind it', function (bool $left) {
+  $arena = new CanvasRectangle(0, 0, 800, 400);
+  $source = createTravelSubject($left ? 700 : 100, 260);
+  $target = createTravelSubject($left ? 35 : 765, 250, 60, 100);
+  $plan = BattleTravelPlanner::plan($source, $target, $arena, new Vector2(80, -40),
+    landing: new BattleTravelLandingSelection([], [], new BattleGroundBand(200, 350), $source->body));
+  expectTravelClear($plan, $source, $arena, [$target->footing]);
+  $arrival = $plan->getPositionAtProgress(1);
+  expect(($left ? -1 : 1) * ($arrival->x - $target->footX))->toBeGreaterThan(0)
+    ->and($arrival->y)->not->toBe($target->footY);
+})->with([true, false]);
+
+it('reports no route if the far side has no reachable landing', function () {
+  $arena = new CanvasRectangle(0, 0, 800, 400);
+  $source = createTravelSubject(700, 260);
+  $nearEdge = createTravelSubject(19, 250, 32, 80);
+  $landing = new BattleTravelLandingSelection([], [], new BattleGroundBand(200, 350), $source->body);
+  expect(BattleTravelPlanner::plan($source, $nearEdge, $arena, new Vector2(80, -40),
+    landing: $landing)->failure)->toBe(BattleTravelFailure::NO_ROUTE);
+
+  $target = createTravelSubject(400, 250, 160, 100);
+  $landingObstacle = new CanvasRectangle(390, 10, 25, 390);
+  expect(BattleTravelPlanner::plan($source, $target, $arena, new Vector2(80, -40),
+    [$landingObstacle], landing: $landing)->failure)->toBe(BattleTravelFailure::NO_ROUTE);
+});
+
+it('uses held silhouette clearance without laying its blade footprint along the transit route', function () {
+  $arena = new CanvasRectangle(0, 0, 800, 400);
+  $source = createTravelSubject(700, 250);
+  $target = createTravelSubject(400, 250);
+  $held = new CanvasRectangle(640, 170, 140, 80);
+  $ground = new BattleGroundBand(245, 251);
+  $landing = new BattleTravelLandingSelection([-25 => [-60, 79]],
+    [array_fill_keys(range(215, 230), [380, 419])], $ground, $held);
+  $plan = BattleTravelPlanner::plan($source, $target, $arena, new Vector2(80, -40), landing: $landing);
+  expectTravelClear($plan, $source, $arena, [$target->footing]);
+  $arrival = $plan->getPositionAtProgress(1);
+  expect($arrival->x)->toBe(300.0)->and($arrival->y)->toBe(250.0);
+});
+
+it('routes the full return silhouette around the selected target reaction within the ground band', function (bool $left) {
+  $arena = new CanvasRectangle(0, 0, 800, 420);
+  $source = createTravelSubject($left ? 700 : 100, 275);
+  $target = createTravelSubject(400, 250);
+  $return = new CanvasRectangle($source->footX - 36, $source->footY - 90, 72, 90);
+  $reaction = new CanvasRectangle(350, 175, 100, 75);
+  $ground = new BattleGroundBand(215, 365);
+  $landing = new BattleTravelLandingSelection([], [], $ground, $source->body, $return, $reaction);
+  $plan = BattleTravelPlanner::plan($source, $target, $arena, new Vector2(80, -40), landing: $landing);
+  expectTravelClear($plan, $source, $arena, [$target->footing]);
+  $endpoint = $plan->getPositionAtProgress(0, returning: true);
+  expect(($endpoint->x - $target->footX) * $plan->facingSign)->toBeGreaterThan(0);
+  for ($frame = 0; $frame <= 40; $frame++) {
+    $anchor = $plan->getPositionAtProgress($frame / 40, returning: true);
+    $dx = $anchor->x - $source->footX;
+    $dy = $anchor->y - $source->footY;
+    expect($anchor->y)->toBeGreaterThanOrEqual($ground->top)->toBeLessThanOrEqual($ground->bottom);
+    expect($return->x + $return->width + $dx <= $reaction->x + .000001
+      || $return->x + $dx >= $reaction->x + $reaction->width - .000001
+      || $return->y + $return->height + $dy <= $reaction->y + .000001
+      || $return->y + $dy >= $reaction->y + $reaction->height - .000001)->toBeTrue();
+  }
+  $blocked = new BattleTravelLandingSelection([], [], new BattleGroundBand(215, 335), $source->body, $return, $reaction);
+  expect(BattleTravelPlanner::plan($source, $target, $arena, new Vector2(80, -40),
+    landing: $blocked)->failure)->toBe(BattleTravelFailure::NO_ROUTE);
+})->with([true, false]);
+
+it('chooses the first reachable destination without changing preferences to route length', function () {
+  $field = [0.0, 0.0, 800.0, 400.0];
+  $wall = [370.0, -20.0, 430.0, 420.0];
+  $home = [100.0, 200.0];
+  $blocked = [700.0, 200.0];
+  $preferred = [265.0, 200.0];
+  $nearby = [120.0, 200.0];
+  expect(BattleRectangleRoute::findPreferredRoute($home, [$blocked, $preferred, $nearby], $field, [$wall]))
+    ->toBe([$home, $preferred]);
+});
 
 it('uses an authored strike point exactly without snapping to a body centre or substitute endpoint', function () {
   $source = createTravelSubject(700, 260);

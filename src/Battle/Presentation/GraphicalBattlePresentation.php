@@ -131,9 +131,10 @@ final class GraphicalBattlePresentation
   /** Collect the source crops before staging assigns any canvas geometry. */
   private function addScenePoseFacts(BattleArtworkFacts $facts): void
   {
-    foreach ($this->participants as $participant) {
+    foreach ($this->getFormationBattlers() as $battler) {
+      $participant = $this->participants[spl_object_id($battler)];
       if ($participant['available']) { $facts->addArtwork($participant['art']); }
-      foreach ($participant['poses']?->roles ?? [] as $pose) {
+      foreach ($this->getScenePoses($battler) as $pose) {
         try {
           $facts->addPose($pose);
         } catch (\InvalidArgumentException|RuntimeException $failure) {
@@ -146,18 +147,58 @@ final class GraphicalBattlePresentation
     }
   }
 
-  /** The selected sheet includes any guard or travel cell needed before the command clock starts. */
-  public function prepareActionArtwork(BattlerPose $pose): BattleArtworkPreparation
+  /** @return list<BattlerPose> The source geometry a selected command may need, including its route and fallback role. */
+  public function getCommandPoses(CharacterInterface $actor, ?int $animationId, BattlePoseRole $role,
+    ActionMovement $movement = ActionMovement::STEP, bool $reducedMotion = false): array
+  {
+    $poses = $this->participants[spl_object_id($actor)]['poses'] ?? null;
+    if ($poses === null) { return []; }
+    $selected = [$poses->getAnimationPose($animationId)];
+    $roles = [$role];
+    if (!$reducedMotion) {
+      $roles[] = BattlePoseRole::getForDeclaredMovement($movement);
+      $roles[] = BattlePoseRole::getForDeclaredMovement($movement, returning: true);
+    }
+    foreach ($roles as $candidate) {
+      if ($candidate !== null && !$candidate->usesSceneResources()) { $selected[] = $poses->getPose($candidate); }
+    }
+    return array_values(array_filter($selected));
+  }
+
+  /** Prepare the selected command before its route, anchors or playback clock need the pixels. */
+  public function prepareActionArtwork(BattlerPose $pose, BattlerPose ...$otherPoses): BattleArtworkPreparation
+  {
+    return $this->prepareCommandArtwork([$pose, ...$otherPoses]);
+  }
+
+  /** @param list<BattlerPose> $poses */
+  public function prepareCommandArtwork(array $poses, ?CharacterInterface $landingActor = null): BattleArtworkPreparation
   {
     return new BattleArtworkPreparation(fn(): BattleArtworkFacts =>
-      PngAssetPreflight::runWithSnapshot(function () use ($pose): BattleArtworkFacts {
-        $facts = new BattleArtworkFacts($this->assetRoot);
-        $facts->addPose($pose);
+      PngAssetPreflight::runWithSnapshot(function () use ($poses, $landingActor): BattleArtworkFacts {
+        $facts = new BattleArtworkFacts($this->assetRoot, withSolidRows: $landingActor !== null);
+        foreach ($poses as $pose) { $facts->addPose($pose); }
+        if ($landingActor !== null) { $this->addLandingArtworkFacts($facts, $landingActor); }
         return $facts;
       }));
   }
 
-  /** Read the current participant cohort before staging or any command clock can begin. */
+  private function addLandingArtworkFacts(BattleArtworkFacts $facts, CharacterInterface $actor): void
+  {
+    $sourceSide = $this->participants[spl_object_id($actor)]['party'] ?? null;
+    foreach ($this->getDrawOrder($this->battle->partyRoster->battlers, $this->battle->troop->members->toArray()) as $participant) {
+      $art = $this->findBoundBaseArtwork($participant);
+      if ($art !== null) { $facts->addArtwork($art); }
+      $roles = [BattlePoseRole::getRestingRole($participant['battler']), BattlePoseRole::IDLE,
+        ...($sourceSide === $participant['party'] ? [] : self::getLandingReactionRoles())];
+      foreach ($roles as $role) {
+        $resting = $participant['poses']?->getPose($role);
+        if ($resting !== null) { $facts->addPose($resting); }
+      }
+    }
+  }
+
+  /** Read the standing and reactive participant cohort before staging and rendering the battle. */
   private function preparePoseFacts(): void
   {
     PngAssetPreflight::runWithSnapshot(function (): void {
@@ -172,45 +213,32 @@ final class GraphicalBattlePresentation
   }
 
   /**
-   * Declare roster-reachable bodies and shared role poses before a command clock starts.
-   * Party resources cover each initial frontline place so swaps do not discover an unprepared body size.
+   * Describe the current battlefield and the resources that persist across formation changes.
    * @param list<AssetHoldResource>|array<string, AssetHoldResource> $additional Owned UI/control resources.
    * @return array<string, AssetHoldResource>
    */
   public function collectBattleResources(array $additional = [], ?BattleEffectResources $effects = null): array
   {
+    return array_replace($this->collectPersistentResources($additional, $effects), $this->collectFormationResources());
+  }
+
+  public static function describeArenaResource(BattleArenaDefinition $arena, BattleCanvasLayout $layout): AssetHoldResource
+  {
+    $canvas = AssetHoldCanvas::fromCanvas(new PresentationCanvas($layout->width, $layout->height));
+    return AssetHoldResource::fromCanvasImage($arena->background, $canvas);
+  }
+
+  /**
+   * @param array<string|int, AssetHoldResource> $additional HUD and control resources.
+   * @return array<string, AssetHoldResource>
+   */
+  public function collectPersistentResources(array $additional, ?BattleEffectResources $effects): array
+  {
     return PngAssetPreflight::runWithSnapshot(function () use ($additional, $effects): array {
       $resources = [];
-      $canvas = AssetHoldCanvas::fromCanvas(new PresentationCanvas($this->layout->width, $this->layout->height));
       foreach ($additional as $resource) { self::addAssetResource($resources, $resource); }
       foreach ($effects?->collectBattleResources($this->battle) ?? [] as $resource) { self::addAssetResource($resources, $resource); }
-      foreach ($this->conditionEffects->getDeclaredTimelines() as $timeline) {
-        foreach (BattleEffectResources::collectTimelineResources($timeline, $this->assetRoot) as $resource) {
-          self::addAssetResource($resources, $resource);
-        }
-      }
-      self::addAssetResource($resources, AssetHoldResource::fromCanvasImage($this->arena->background, $canvas));
-      foreach ($this->participants as $participant) {
-        $art = $this->findBoundBaseArtwork($participant);
-        if ($participant['artBound'] && $art === null) {
-          // Preserve the real missing binding for renderer admission; an unbound name fallback has no asset.
-          self::addAssetResource($resources, new AssetHoldResource($participant['art']->asset));
-        }
-        $slots = $participant['party'] ? $this->getStaging()->party : [$this->getSlot($participant['battler'])];
-        foreach ($slots as $slot) {
-          $base = BattleFormationLayout::getBasePlacement($slot, $art, $this->layout,
-            $participant['poses'], $participant['scale'], $this->scale)['bounds'];
-          $basePixelScale = $art === null ? null : $base->width / $art->width / $slot->displayScale;
-          if ($art !== null) {
-            self::addAssetResource($resources, AssetHoldResource::fromCanvasImage(new CanvasImage('battle-preparation',
-              $art->asset, $base, sourceRect: $art->sourceRect), $canvas));
-          }
-          foreach ($participant['poses']?->roles ?? [] as $pose) {
-            $this->addPoseResources($resources, $pose, $pose->getDeclaredSourceCells(), $slot, $basePixelScale,
-              $participant, $canvas);
-          }
-        }
-      }
+      self::addAssetResource($resources, self::describeArenaResource($this->arena, $this->layout));
       // Surface width depends on the current submerged silhouette. Keep these small cells at master resolution.
       foreach ($this->layout->contactEffects->getDeclaredPoses() as $pose) {
         foreach ($pose->getDeclaredSourceCells() as $cell) {
@@ -222,11 +250,130 @@ final class GraphicalBattlePresentation
     });
   }
 
+  /** @return list<CharacterInterface> Current roster order also defines the initial party slot indices. */
+  private function getFormationBattlers(): array
+  {
+    return [...$this->battle->partyRoster->battlers, ...$this->battle->troop->members->toArray()];
+  }
+
+  public function hasInterceptionPresentation(): bool
+  {
+    return $this->conditionEffects->hasInterceptionBindings();
+  }
+
+  /** @return list<BattlerPose> */
+  private function getScenePoses(CharacterInterface $battler, ?BattleCommandPlayback $playback = null): array
+  {
+    $sets = $this->participants[spl_object_id($battler)]['poses'] ?? null;
+    if ($sets === null) { return []; }
+    $conditionRoles = $this->getConditionRoles($battler, $playback);
+    $poses = [];
+    foreach ($sets->roles as $value => $pose) {
+      $role = BattlePoseRole::from($value);
+      if ($role->usesSceneResources() && (!$role->isConditionPose() || in_array($role, $conditionRoles, true))) {
+        $poses[] = $pose;
+      }
+    }
+    return $poses;
+  }
+
+  /** @return list<BattlePoseRole> */
+  private function getConditionRoles(CharacterInterface $battler, ?BattleCommandPlayback $playback): array
+  {
+    $roles = $playback?->getRetainedConditionRoles($battler) ?? [];
+    $rest = BattlePoseRole::getRestingRole($battler);
+    if ($rest->isConditionPose() && !in_array($rest, $roles, true)) { $roles[] = $rest; }
+    return $roles;
+  }
+
+  public function getFormationResourceKey(?BattleCommandPlayback $playback = null): array
+  {
+    $formation = $this->battle->formation;
+    $battlers = $this->getFormationBattlers();
+    $positions = array_map(fn(CharacterInterface $battler): array => [
+      $battler, $formation->getInitialPosition($battler), $formation->getPosition($battler),
+      $this->getConditionRoles($battler, $playback),
+    ], $battlers);
+    return [$positions, $this->conditionEffects->getActiveLoopIds($battlers)];
+  }
+
+  /** @return array<string, AssetHoldResource> Scene-owned role sheets at the active battlers' actual slots. */
+  public function collectFormationResources(?BattleCommandPlayback $playback = null): array
+  {
+    return PngAssetPreflight::runWithSnapshot(function () use ($playback): array {
+      $resources = [];
+      $canvas = AssetHoldCanvas::fromCanvas(new PresentationCanvas($this->layout->width, $this->layout->height));
+      [$grounds, $sides] = $this->collectFacingGrounds();
+      $battlers = $this->getFormationBattlers();
+      foreach ($battlers as $battler) {
+        $identity = spl_object_id($battler);
+        $participant = $this->participants[$identity];
+        $slot = $this->getSlot($battler);
+        $art = $this->findBoundBaseArtwork($participant);
+        if ($participant['artBound'] && $art === null) {
+          self::addAssetResource($resources, new AssetHoldResource($participant['art']->asset));
+        }
+        $base = BattleFormationLayout::getBasePlacement($slot, $art, $this->layout,
+          $participant['poses'], $participant['scale'], $this->scale)['bounds'];
+        $basePixelScale = $art === null ? null : $base->width / $art->width / $slot->displayScale;
+        $facing = BattleEffectDirection::getOpponentsFacing($identity, $grounds, $sides);
+        $mirror = $facing !== null && $facing !== BattleEffectDirection::getAuthoredFacing($participant['party']);
+        if ($art !== null) {
+          self::addAssetResource($resources, AssetHoldResource::fromCanvasImage(new CanvasImage('battle-preparation',
+            $art->asset, $base, sourceRect: $art->sourceRect, flipX: $mirror), $canvas));
+        }
+        foreach ($this->getScenePoses($battler, $playback) as $pose) {
+          $this->addPoseResources($resources, $pose, $pose->getDeclaredSourceCells(), $slot, $basePixelScale,
+            $participant, $canvas, $mirror);
+        }
+      }
+      foreach ($this->conditionEffects->getActiveLoopIds($battlers) as $id) {
+        $timeline = $this->conditionEffects->loadLoopingTimeline($id,
+          \Ichiloto\Engine\Animations\Timelines\EffectPresentation::GRAPHICAL);
+        foreach (BattleEffectResources::collectTimelineResources($timeline, $this->assetRoot) as $resource) {
+          self::addAssetResource($resources, $resource);
+        }
+      }
+      return $resources;
+    });
+  }
+
+  public function prepareFormationArtwork(?BattleCommandPlayback $playback): BattleArtworkPreparation
+  {
+    return new BattleArtworkPreparation(fn(): BattleArtworkFacts =>
+      PngAssetPreflight::runWithSnapshot(function () use ($playback): BattleArtworkFacts {
+        $facts = new BattleArtworkFacts($this->assetRoot);
+        foreach ($this->getFormationBattlers() as $battler) {
+          $art = $this->findBoundBaseArtwork($this->participants[spl_object_id($battler)]);
+          if ($art !== null) { $facts->addArtwork($art); }
+          foreach ($this->getScenePoses($battler, $playback) as $pose) { $facts->addPose($pose); }
+        }
+        return $facts;
+      }));
+  }
+
   private function findBoundBaseArtwork(array $participant): ?BattlerArtwork
   {
     $art = $participant['art'];
     $size = $participant['artBound'] ? PngAssetPreflight::getAvailableSize($this->assetRoot, $art->asset) : null;
     return $size === null ? null : $art->clampedTo($size['width'], $size['height']);
+  }
+
+  /** @return list<BattlerPose> The committed actor's command-owned sheets, including its ordinary pose fallback. */
+  public function getPlaybackOwnedPoses(BattleCommandPlayback $playback): array
+  {
+    if ($playback->plan->resultsOnly) { return []; }
+    $poses = [$playback->plan->actionPoseOverride];
+    if (!$playback->pose->usesSceneResources()) {
+      $poses[] = $this->getPose($playback->actor, $playback->pose);
+    }
+    if ($playback->plan->movementPoses) {
+      foreach ([false, true] as $returning) {
+        $role = BattlePoseRole::getForMovement($playback->plan->movement, $playback->plan->travel, $returning);
+        if ($role !== null) { $poses[] = $this->getPose($playback->actor, $role); }
+      }
+    }
+    return array_values(array_filter($poses));
   }
 
   /** Prepare only the focused or committed actor's bound animation pose.
@@ -311,6 +458,26 @@ final class GraphicalBattlePresentation
     return $this->collectFieldResources($samples, $idleSeconds, false, $imageFlips, $bottomFade, max($scales));
   }
 
+  /**
+   * A zoom holds one maximum draw size and expands the whole selected sequence. Once a
+   * battler is visible, translation and elapsed cell time add no new preparations.
+   * Keep the per-sample path for waterline fades and alternate travel grids.
+   * @return list<mixed>|null
+   */
+  private static function getZoomSelection(BattleCommandPlayback $sample, array $participant, float $tone): ?array
+  {
+    $battler = $participant['battler'];
+    $travel = $sample->actor === $battler ? $sample->plan->travel : null;
+    if ($travel?->usesFarPose || $travel?->arrivalPose !== null) { return null; }
+    $role = $sample->getPoseRole($battler, $participant['poses']);
+    return [$tone, $role, $sample->getBoundActionPose($battler, $role),
+      $sample->getAuthoredReaction($battler, false)['role'] ?? null,
+      $sample->getPoseSequence($battler, $role),
+      // A planted first impact can show its separate rest cell during anticipation.
+      ($sample->getPoseElapsedFromImpactSeconds($battler) ?? 0) < 0,
+      $sample->isPresentedKnockedOut($battler) && !$sample->isAwaitingFallbackHit($battler)];
+  }
+
   /** @param list<?BattleCommandPlayback> $samples @return array<string, AssetHoldResource> */
   private function collectFieldResources(array $samples, float $idleSeconds, bool $reducedMotion,
     bool $imageFlips, bool $bottomFade, ?float $sampleScale = null): array
@@ -330,11 +497,18 @@ final class GraphicalBattlePresentation
       if (PngAssetPreflight::getAvailableSize($this->assetRoot, $this->arena->background->asset) !== null) {
         self::addAssetResource($resources, $describe($this->arena->background));
       }
+      // Every sample can change the visible cell or its treatment. Expand the remaining
+      // cells once per pose and treatment within this immutable artwork snapshot.
+      $expanded = new \WeakMap();
+      $prepared = [];
       $frontline = $this->battle->partyRoster->battlers;
       $enemies = $this->battle->troop->members->toArray();
       foreach ($samples as $sample) {
         $tone = $sample === null ? [] : BattleEffectTone::getMultipliers($sample, $reducedMotion);
         foreach ($this->getDrawOrder($frontline, $enemies, $sample, $reducedMotion) as $identity => $participant) {
+          $zoom = $sampleScale !== null && $sample !== null
+            ? self::getZoomSelection($sample, $participant, $tone[$identity] ?? 1.0) : null;
+          if ($zoom !== null && ($prepared[$identity] ?? null) === $zoom) { continue; }
           $projected = $this->projectBattler($identity, $participant, $sample, $reducedMotion, true,
             $idleSeconds, imageFlips: $imageFlips);
           if (!$projected['available'] || !$projected['isOnCanvas']) { continue; }
@@ -346,13 +520,17 @@ final class GraphicalBattlePresentation
           if ($paint === null) { continue; }
           $resource = $describe($paint);
           self::addAssetResource($resources, $resource);
+          if ($zoom !== null && $paint->bottomFade === null) { $prepared[$identity] = $zoom; }
           $pose = $projected['pose'];
           if ($pose === null) { continue; }
-          $usesCommandPose = $sample?->actor === $participant['battler'];
+          $travel = $sample?->actor === $participant['battler'] ? $sample->plan->travel : null;
+          $far = $travel?->usesFarPose ?? false;
+          $arrival = $travel?->arrivalPose;
+          $selection = [$resource->base, $resource->drawSize, $far, $arrival];
+          if (($expanded[$pose] ?? null) == $selection) { continue; }
+          $expanded[$pose] = $selection;
           $cells = $reducedMotion ? [$pose->restFrame] : array_unique([
-            ...$pose->getSequenceFrames(BattlePoseSequence::MAIN,
-              $usesCommandPose && ($sample?->plan->travel?->usesFarPose ?? false),
-              $usesCommandPose ? $sample?->plan->travel?->arrivalPose : null),
+            ...$pose->getSequenceFrames(BattlePoseSequence::MAIN, $far, $arrival),
             ...$pose->entryFrames, ...$pose->exitFrames,
             ...($pose->guardFrame === null ? [] : [$pose->guardFrame]),
           ]);
@@ -379,11 +557,25 @@ final class GraphicalBattlePresentation
     $recipient = $this->participants[$targetId] ?? throw new RuntimeException('Travel target is absent from the battlefield.');
     if ($source['party'] === $recipient['party']) { throw new \InvalidArgumentException('Melee travel requires opposing sides.'); }
     // Routing consumes current body geometry, independent of arena/HUD composition and native allocations.
-    $images = PngAssetPreflight::runWithSnapshot(function () use ($poseElapsedSeconds): array {
+    $landPastTarget = $movement === ActionMovement::FLASH_STEP_PAST_TARGET;
+    [$images, $occupiedRows, $targetRows] = PngAssetPreflight::runWithSnapshot(function () use ($poseElapsedSeconds, $landPastTarget, $sourceId, $targetId): array {
       $drawn = [];
+      $occupied = [];
+      $targetRows = [];
       foreach ($this->getDrawOrder($this->battle->partyRoster->battlers, $this->battle->troop->members->toArray()) as $id => $participant) {
         $projected = $this->projectBattler($id, $participant, null, false, true, $poseElapsedSeconds);
-        if ($projected['available'] && $projected['isOnCanvas']) { $drawn[$id] = $projected['image']; }
+        if (!$projected['available'] || !$projected['isOnCanvas']) { continue; }
+        $image = $projected['image'];
+        $drawn[$id] = $image;
+        if ($landPastTarget && $id !== $sourceId) {
+          $frames = $this->getRestingFrameImages($image, $projected['pose']);
+          if ($id === $targetId) {
+            $targetRows = $this->getTargetLandingRows($participant, $image->flipX, $frames);
+            array_push($occupied, ...$targetRows);
+          } else {
+            array_push($occupied, ...$this->getLandingRows($frames));
+          }
+        }
       }
       $bounds = PngAssetBounds::getVisibleBoundsForImages($this->assetRoot, array_values($drawn));
       $images = [];
@@ -393,7 +585,7 @@ final class GraphicalBattlePresentation
         $slot = $this->getSlot($this->participants[$id]['battler']);
         $images[$id] = ['image' => $drawn[$id], 'body' => $body, 'foot' => new Vector2($slot->x, $slot->y)];
       }
-      return $images;
+      return [$images, $occupied, $targetRows];
     });
     if (!isset($images[$sourceId], $images[$targetId])) { throw new RuntimeException('Travel needs current visible source and target artwork.'); }
     $from = $images[$sourceId]; $to = $images[$targetId];
@@ -419,7 +611,7 @@ final class GraphicalBattlePresentation
     $arrivalPose = null;
     if ($boundPose !== null && $boundPose->arrivalPoses !== []) {
       $approach = $body;
-      if ($movement === \Ichiloto\Engine\Animations\ActionMovement::FLASH_STEP && $boundPose->guardFrame !== null) {
+      if ($movement->isFlashStep() && $boundPose->guardFrame !== null) {
         $guard = $this->projectBattler($sourceId, $source, null, false, true, $poseElapsedSeconds, guardPose: $boundPose);
         $approach = $this->locateBody($guard['image'], $sourceId);
         if ($mirror !== $guard['image']->flipX) {
@@ -437,19 +629,40 @@ final class GraphicalBattlePresentation
     $poseReach = $arrivalPose?->reach ?? ($usesFarPose ? $farPose->reach : $pose?->reach);
     $reach = $poseReach?->getCanvasOffset($unit) ?? new Vector2(
       max(0, $sign < 0 ? $from['foot']->x - $body->x : $body->x + $body->width - $from['foot']->x), 0);
-    // Ground routing keeps the standing body's existing clearance. Movement artwork is checked on its own phase clock.
-    // Flash-step transits belong to the bound action pose, rather than the independent Move/Return roles.
-    $envelope = $movement === \Ichiloto\Engine\Animations\ActionMovement::FLASH_STEP
-      ? $this->getTravelEnvelope($actor, $body, $mirror,
-        [[$boundPose, BattlePoseSequence::ENTRY], [$boundPose, BattlePoseSequence::EXIT]]) : $body;
+    // Check both the plant and the change of silhouette as return starts from that same anchor.
+    $area = $this->layout->battlerArea ?? new CanvasRectangle(0, 0, $this->layout->width, $this->layout->getHudTop());
+    $transit = [[$boundPose, BattlePoseSequence::ENTRY], [$boundPose, BattlePoseSequence::EXIT]];
+    $landing = null;
+    if ($landPastTarget) {
+      if ($boundPose === null || $boundPose->impactFrame !== 0
+        || $boundPose->entryFrames === [] || $boundPose->exitFrames === []) {
+        throw new \InvalidArgumentException('A far-side flash step requires a bound planted pose and both transit sequences.');
+      }
+      $returnFrames = $this->getTravelFrameImages($actor, $mirror, [[$boundPose, BattlePoseSequence::EXIT]],
+        $usesFarPose, $arrivalPose, placeOnGround: true);
+      $held = [...$this->getTravelFrameImages($actor, $mirror, [[$boundPose, BattlePoseSequence::MAIN]],
+        $usesFarPose, $arrivalPose, placeOnGround: true), ...$returnFrames];
+      $poseRows = [];
+      foreach ($this->getLandingRows($held, $from['foot']) as $rows) {
+        foreach ($rows as $y => [$left, $right]) {
+          $previous = $poseRows[$y] ?? [$left, $right];
+          $poseRows[$y] = [min($previous[0], $left), max($previous[1], $right)];
+        }
+      }
+      $landing = new BattleTravelLandingSelection($poseRows, $occupiedRows,
+        $this->layout->getGround($this->arena), $this->getImageEnvelope($held),
+        $this->getImageEnvelope($returnFrames), BattleTravelLandingSelection::getRowEnvelope($targetRows));
+    }
+    $envelope = $movement->isFlashStep() ? $this->getImageEnvelope(
+      $this->getTravelFrameImages($actor, $mirror, $transit, $usesFarPose, $arrivalPose,
+        placeOnGround: $landPastTarget), $body) : $body;
     $plan = BattleTravelPlanner::plan(new BattleTravelSubject($from['foot'], $envelope, $footing),
       new BattleTravelSubject($to['foot'], $to['body'], BattleFormationClearance::getFooting($to['body'])),
-      $this->layout->battlerArea ?? new CanvasRectangle(0, 0, $this->layout->width, $this->layout->getHudTop()),
+      $area,
       $reach, array_values(array_map(static fn(array $entry): CanvasRectangle => BattleFormationClearance::getFooting($entry['body']),
         array_diff_key($images, [$sourceId => true, $targetId => true]))), $strike,
-      $this->layout->advanceSpeed, $this->layout->returnSpeed, $sign, $usesFarPose, $arrivalPose);
-    if (!$plan->isPossible || $movement === \Ichiloto\Engine\Animations\ActionMovement::FLASH_STEP) { return $plan; }
-    $area = $this->layout->battlerArea ?? new CanvasRectangle(0, 0, $this->layout->width, $this->layout->getHudTop());
+      $this->layout->advanceSpeed, $this->layout->returnSpeed, $sign, $usesFarPose, $arrivalPose, $landing);
+    if (!$plan->isPossible || $movement->isFlashStep()) { return $plan; }
     $move = $source['poses']?->getPose(BattlePoseRole::MOVE);
     $return = $source['poses']?->getPose(BattlePoseRole::RETURNING);
     foreach ([[$move, false], [$return ?? $move, true]] as [$pose, $returning]) {
@@ -471,6 +684,59 @@ final class GraphicalBattlePresentation
       }
     }
     return $plan;
+  }
+
+  /**
+   * Resting roles use the same pivot, scale, clip and facing for every cell. Reuse
+   * the selected projection, including the actual fallback if its active role could not draw.
+   *
+   * @return list<CanvasImage>
+   */
+  private function getRestingFrameImages(CanvasImage $image, ?BattlerPose $pose): array
+  {
+    if ($pose === null || count($pose->frames) === 1) { return [$image]; }
+    $images = [];
+    foreach (array_unique($pose->frames, SORT_NUMERIC) as $cell) {
+      $art = $pose->getArtworkForCell($this->assetRoot, $cell)
+        ?? throw new RuntimeException('Resting pose artwork is unavailable: ' . $pose->asset);
+      $images[] = new CanvasImage($image->id, $art->asset, $image->destination, $image->layer, $art->sourceRect,
+        $image->opacity, $image->clipRect, $image->brightness, $image->flipX, $image->flipY,
+        $image->rotation, $image->pivot, $image->bottomFade);
+    }
+    return $images;
+  }
+
+  /** @return list<BattlePoseRole> */
+  private static function getLandingReactionRoles(): array
+  {
+    return [BattlePoseRole::DAMAGE, BattlePoseRole::HEAL, BattlePoseRole::AFFLICTED,
+      BattlePoseRole::ENHANCED, BattlePoseRole::KNOCKOUT, BattlePoseRole::CONCEDE];
+  }
+
+  /**
+   * @param list<CanvasImage> $resting
+   * @return list<array<int, array{int, int}>>
+   */
+  private function getTargetLandingRows(array $participant, bool $mirror, array $resting): array
+  {
+    $target = $participant['battler'];
+    $damage = $participant['poses']?->getPose(BattlePoseRole::DAMAGE);
+    $rows = $this->getLandingRows($resting);
+    $recoil = (int)ceil($this->getSlot($target)->width * BattleCommandPlayback::DAMAGE_RECOIL_FRACTION);
+    $recoilRows = $damage === null ? $rows : $this->getLandingRows(
+      $this->getTravelFrameImages($target, $mirror, [[$damage, BattlePoseSequence::MAIN]], placeOnGround: true));
+    foreach ($recoilRows as $frame) {
+      // A logical pixel may be entered from either side as the artwork moves across the raster grid.
+      $rows[] = array_map(static fn(array $span): array => [$span[0] - $recoil, $span[1] + $recoil], $frame);
+    }
+    foreach (self::getLandingReactionRoles() as $role) {
+      if ($role === BattlePoseRole::DAMAGE) { continue; }
+      $pose = $participant['poses']?->getPose($role);
+      if ($pose === null) { continue; }
+      array_push($rows, ...$this->getLandingRows($this->getTravelFrameImages($target, $mirror,
+        [[$pose, BattlePoseSequence::MAIN]], placeOnGround: true, knockedOut: $role === BattlePoseRole::KNOCKOUT)));
+    }
+    return $rows;
   }
 
   /** Actual visible rectangles at the original anchor, preserving playback order and repeated holds. @return non-empty-list<CanvasRectangle> */
@@ -511,34 +777,76 @@ final class GraphicalBattlePresentation
     return $frames;
   }
 
-  /** @param list<array{?BattlerPose, BattlePoseSequence}> $sequences */
-  private function getTravelEnvelope(CharacterInterface $actor, CanvasRectangle $body, bool $mirror, array $sequences): CanvasRectangle
+  /**
+   * @param list<array{?BattlerPose, BattlePoseSequence}> $sequences
+   * @return list<CanvasImage>
+   */
+  private function getTravelFrameImages(CharacterInterface $actor, bool $mirror, array $sequences,
+    bool $usesFarPose = false, ?BattlePoseAngleVariant $arrivalPose = null, bool $placeOnGround = false,
+    ?bool $knockedOut = null): array
   {
     $participant = $this->participants[spl_object_id($actor)];
     $slot = $this->getSlot($actor);
-    $base = $this->placeBaseArtwork($slot, $participant['art'], $participant['poses'], spl_object_id($actor), $participant['scale']);
-    $pixelScale = $base->width / $participant['art']->width / $slot->displayScale;
-    $left = $body->x; $top = $body->y; $right = $left + $body->width; $bottom = $top + $body->height;
+    $artwork = $this->findBoundBaseArtwork($participant);
+    $base = $this->placeBaseArtwork($slot, $artwork, $participant['poses'], spl_object_id($actor), $participant['scale']);
+    $pixelScale = $artwork === null ? null : $base->width / $artwork->width / $slot->displayScale;
     $images = [];
     foreach ($sequences as [$pose, $sequence]) {
       if ($pose === null) { continue; }
-      foreach (array_keys(array_unique($pose->getSequenceFrames($sequence))) as $entry) {
-        $art = $pose->getArtwork($this->assetRoot, $entry / $pose->fps, sequence: $sequence);
+      foreach (array_keys(array_unique($pose->getSequenceFrames($sequence, $usesFarPose, $arrivalPose))) as $entry) {
+        $art = $pose->getArtwork($this->assetRoot, $entry / $pose->fps, sequence: $sequence,
+          useFarPose: $usesFarPose, arrivalPose: $arrivalPose);
         if ($art === null) { throw new RuntimeException('Travel pose artwork is unavailable: ' . $pose->asset); }
         $bounds = BattleFormationLayout::getPosePlacement($slot, $art, $pixelScale, $this->layout,
           $participant['scale'], $this->scale, $pose->scaleSpan, $participant['poses']);
-        if ($mirror) { $bounds = new CanvasRectangle(2 * $slot->x - $bounds->x - $bounds->width, $bounds->y, $bounds->width, $bounds->height); }
+        $clip = null;
+        if ($placeOnGround) {
+          $elevation = BattlerGroundContact::getElevation($participant['grounding'], $participant['habitat'],
+            $this->layout, $knockedOut ?? $actor->isKnockedOut, $pose);
+          [$bounds, $clip] = BattlerGroundContact::place($bounds,
+            BattlerGroundContact::getOffset($elevation, $slot, $this->scale), $slot->y, $this->layout);
+        }
+        if ($mirror) { $bounds = new CanvasRectangle(2 * $slot->x - $bounds->x - $bounds->width, $bounds->y,
+          $bounds->width, $bounds->height, allowOutsideCanvas: true); }
+        if ($clip !== null) {
+          $clip = new CanvasRectangle($bounds->x, $clip->y, $bounds->width, $clip->height, allowOutsideCanvas: true);
+        }
         $images[] = new CanvasImage('travel-envelope', $art->asset,
-          $bounds, sourceRect: $art->sourceRect, flipX: $mirror);
+          $bounds, sourceRect: $art->sourceRect, clipRect: $clip, flipX: $mirror);
       }
     }
+    return $images;
+  }
+
+  /** @param list<CanvasImage> $images */
+  private function getImageEnvelope(array $images, ?CanvasRectangle $initial = null): CanvasRectangle
+  {
+    $visibleBodies = $initial === null ? [] : [$initial];
     foreach (PngAssetBounds::getVisibleBoundsForImages($this->assetRoot, $images) as $result) {
       $visible = $result['bounds'];
       if ($visible === null) { throw new RuntimeException('Travel pose has no visible body.'); }
-      $left = min($left, $visible->x); $top = min($top, $visible->y);
-      $right = max($right, $visible->x + $visible->width); $bottom = max($bottom, $visible->y + $visible->height);
+      $visibleBodies[] = $visible;
     }
-    return new CanvasRectangle($left, $top, $right - $left, $bottom - $top);
+    $left = min(array_column($visibleBodies, 'x'));
+    $top = min(array_column($visibleBodies, 'y'));
+    $right = max(array_map(static fn(CanvasRectangle $rect): float => $rect->x + $rect->width, $visibleBodies));
+    $bottom = max(array_map(static fn(CanvasRectangle $rect): float => $rect->y + $rect->height, $visibleBodies));
+    return new CanvasRectangle($left, $top, $right - $left, $bottom - $top, allowOutsideCanvas: true);
+  }
+
+  /**
+   * @param list<CanvasImage> $images
+   * @return list<array<int, array{int, int}>>
+   */
+  private function getLandingRows(array $images, ?Vector2 $origin = null): array
+  {
+    $facts = PngAssetBounds::getSolidRowsForImages($this->assetRoot, $images, $origin);
+    foreach ($facts as $index => $result) {
+      if ($result['diagnostic'] !== null) {
+        throw new RuntimeException('Battle landing silhouette unavailable: ' . $images[$index]->asset . ': ' . $result['diagnostic']);
+      }
+    }
+    return array_column($facts, 'rows');
   }
 
   /** Initial screen-space ground separation as a share of the canvas diagonal. */
@@ -710,8 +1018,7 @@ final class GraphicalBattlePresentation
       $member = $participant['battler'];
       $slots = $participant['party'] ? $presentation->staging->party : [$presentation->enemySlots[$identity]];
       if ($participant['party'] && $arrangesFrontline) {
-        // Generated positions depend on their occupants. A reserve wave is
-        // arranged when it enters, but its assets are admitted at battle setup.
+        // Generated positions depend on their occupants. A reserve wave is arranged when it enters.
         if (!isset($partyIndices[$identity])) {
           if ($available) { $images[] = $participant['image']; }
           continue;
@@ -811,7 +1118,8 @@ final class GraphicalBattlePresentation
     $stageFrame = $includeOptionalArtwork && $playback !== null && !$playback->isCompleted
       ? $playback->plan->getCinematicStageFrame($playback->session->currentFrame, $reducedMotion) : null;
     $stageCanvas = $stageFrame === null ? null : CinematicStagePresentation::compose($stageFrame,
-      $playback->plan->getCinematicStageSegments($playback->session->currentFrame, $reducedMotion), $this->assetRoot, $this->layout->width, $this->layout->height,
+      $playback->plan->getCinematicStageSegments($playback->session->currentFrame, $reducedMotion, $stageFrame->contentFrame),
+      $this->assetRoot, $this->layout->width, $this->layout->height,
       $imageFlips, $compositing, $recordStageEffect, retainSourceAtViewport: $imageRotation && $imageClips, arena: $this->arena);
     if ($stageCanvas !== null) {
       if ($stageCanvas->groups !== []) { self::requireColourGroups('stage lighting'); }
@@ -1060,10 +1368,11 @@ final class GraphicalBattlePresentation
       foreach ([$playback->actor, ...$playback->targets] as $battler) {
         $identity = spl_object_id($battler);
         if (!isset($conditionBattlers[$identity])) { continue; }
-        $resting = $this->projectBattler($identity, $this->participants[$identity], null, $reducedMotion,
-          $includeOptionalArtwork, $field?->getPoseElapsedSeconds() ?? 0);
-        $cursorBodies[$identity] = $resting['available'] ? $this->locateBody($resting['image'], $identity)
-          : $resting['image']->destination;
+        $cursorBodies[$identity] = function () use ($identity, $reducedMotion, $includeOptionalArtwork, $field): CanvasRectangle {
+          $resting = $this->projectBattler($identity, $this->participants[$identity], null, $reducedMotion,
+            $includeOptionalArtwork, $field?->getPoseElapsedSeconds() ?? 0);
+          return $resting['available'] ? $this->locateBody($resting['image'], $identity) : $resting['image']->destination;
+        };
       }
     }
     $badges = GraphicalBattleConditions::compose($this->layout, $conditionBattlers, $bodies, $this->assetRoot, $this->headAttachments,
@@ -1177,11 +1486,11 @@ final class GraphicalBattlePresentation
   {
     $wake = $playback->plan->flashStep->wake ?? null;
     $travel = $playback->plan->travel;
-    $phase = $playback->phase;
+    $phase = $playback->getFlashStepPhase();
     if ($wake === null || !$travel?->isPossible || $playback->isCompleted || !in_array($phase, ['advance', 'return'], true)) {
       return null;
     }
-    $window = $playback->plan->phases[$phase];
+    $window = $playback->getFlashStepWindow($phase);
     $elapsed = $playback->session->currentFrame - $window['start'];
     $index = intdiv($elapsed * count($wake->opacityPercent), $window['length']);
     $opacity = $wake->opacityPercent[$index] / 100;
@@ -1365,7 +1674,7 @@ final class GraphicalBattlePresentation
     if ($mirror) { $bounds = new CanvasRectangle(2 * $slot->x - $bounds->x - $bounds->width, $bounds->y,
       $bounds->width, $bounds->height, allowOutsideCanvas: true); }
     $offset = $travel !== null ? $playback->getTravelOffset() : new Vector2(0, 0);
-    $advance = $travel === null && !$reducedMotion && $activeActor && $playback->plan->movement !== ActionMovement::STATIONARY
+    $advance = $travel === null && !$reducedMotion && $activeActor && $playback->plan->movement === ActionMovement::STEP
       ? $playback->getAdvanceFraction() : 0;
     $motion = $includeOptionalArtwork ? BattleBattlerMotion::getOffset($playback, $battler, $opponentsFacing, $reducedMotion) : null;
     if ($motion !== null && (!\Ichiloto\Engine\Rendering\Presentation\PresentationSession::supportsCapability(

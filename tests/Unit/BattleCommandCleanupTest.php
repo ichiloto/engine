@@ -523,3 +523,40 @@ it('stops only the abandoned battle command’s authored sounds and lets a compl
   $runner->update(10);
   expect($cues)->toBe(['intro', 'hit'])->and($resolutions)->toBe(1);
 })->with([false, true])->with([false, true]);
+
+it('keeps the recipient visible until deferred stage feedback even when the hit is lethal', function (int $hit, bool $arena) {
+  [, $context, , $actor, , $enemies] = createTargetExecutionFixture(false, true, $this->createStub(AudioManager::class));
+  $target = $enemies[0];
+  $target->stats->currentHp = 100;
+  $stage = ['canvas' => ['width' => 400, 'height' => 300], 'startFrame' => 0, 'restoreFrame' => 6,
+    'camera' => [['id' => 'initial', 'frame' => 0, 'focus' => ['x' => 200, 'y' => 150], 'zoom' => 1]]];
+  $effect = new \Ichiloto\Engine\Cutscenes\Summons\SummonCompiledCutscene('stage', '', fps: 10,
+    defaults: ['lengthFrames' => 10, 'stage' => $stage, 'effectTiming' => ['mode' => $arena ? 'arena' : 'frame', 'frame' => $hit]]);
+  $feedback = [];
+  $runner = new BattleCommandRunner($context, $actor, [$target], null, 'Call',
+    new BattleTurnTimings(0, 0, 0, 0, .2, .2, 0), null, $effect,
+    static function () use ($target): void { $target->stats->currentHp = 0; },
+    static fn() => [['text' => 'damage']],
+    static function ($cue) use (&$feedback): void { if ($cue['type'] === 'commandResult') { $feedback[] = $cue['frame']; } });
+  try {
+    $runner->begin();
+    $playback = $runner->playback;
+    $plan = $playback->plan;
+    $impact = $plan->getCommandFrameForAuthoredFrame('target', $hit);
+    $reaction = $plan->phases['reaction']['start'];
+    $at = $plan->getCommandFrameForAuthoredFrame('target', 8);
+    for ($tick = 0; $tick < $at; $tick++) { $runner->update(1 / BattleCommandTimeline::FPS); }
+    expect($target->isKnockedOut)->toBeTrue()
+      ->and($plan->getCinematicStageFrame($playback->session->currentFrame)?->active)->toBeFalse()
+      ->and($playback->isPresentedKnockedOut($target))->toBe($arena)
+      ->and($playback->getPoseRole($target) === BattlePoseRole::KNOCKOUT)->toBe($arena)
+      ->and($feedback)->toBe($arena ? [$impact] : []);
+    for (; $tick <= $reaction; $tick++) { $runner->update(1 / BattleCommandTimeline::FPS); }
+    expect($playback->isPresentedKnockedOut($target))->toBeTrue()
+      ->and($playback->getEnemyDefeatTreatment($target)['visible'])->toBeTrue()
+      ->and($feedback)->toBe([$arena ? $impact : $reaction])
+      ->and($playback->presentationFailure)->toBeNull();
+  } finally {
+    $runner->dispose();
+  }
+})->with([[2, false], [7, false], [6, true]]);

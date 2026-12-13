@@ -63,6 +63,8 @@ final class RetainedPresentation
     private int $acknowledgedGeneration = 0;
     private int $progressGeneration = 0;
     private ?float $pendingSince = null;
+    /** @var array<string, scalar|null> The trace context of the desired composition. */
+    private array $frameTrace = [];
     private ?float $recoveryStartedAt = null;
     private ?RetainedUpload $upload = null;
     private ?RetainedUpload $reconcile = null;
@@ -139,8 +141,12 @@ final class RetainedPresentation
         if ($frame->owner !== $this->frameOwner) { throw new LogicException('A retained frame belongs to its renderer session.'); }
     }
 
-    /** @param list<AssetHoldRequest>|null $assetHolds Null replays the captured low-level resource set. */
-    public function presentFrame(RetainedFrame $frame, ?PresentationCanvas $screenOverlay = null, ?array $assetHolds = null): bool
+    /**
+     * @param list<AssetHoldRequest>|null $assetHolds Null replays the captured low-level resource set.
+     * @param array<string, scalar|null> $trace Diagnostic context for the frame being composed.
+     */
+    public function presentFrame(RetainedFrame $frame, ?PresentationCanvas $screenOverlay = null, ?array $assetHolds = null,
+        array $trace = []): bool
     {
         $this->assertOwnsFrame($frame);
         $assetHolds ??= $frame->assetHolds;
@@ -179,6 +185,7 @@ final class RetainedPresentation
         $this->worldCanvases = $frame->worldCanvases;
         $this->updateCanvas($canvas, $frame->canvasIsOverlay);
         $this->setViewport($frame->viewport);
+        $this->frameTrace = $trace;
         return $this->flush();
     }
 
@@ -264,6 +271,12 @@ final class RetainedPresentation
         }
     }
 
+    /** A separate preload must leave one complete frame available for the current composition. */
+    public function canPreloadBeforeFrame(): bool
+    {
+        return !$this->hasPendingUpload() && count($this->framesInFlight) + 1 < self::MAX_FRAMES_IN_FLIGHT;
+    }
+
     /** Pending staged/coalesced work, not the final display acknowledgement. */
     public function hasPendingUpload(): bool { return $this->reset || $this->upload !== null || $this->reconcile !== null; }
 
@@ -287,6 +300,7 @@ final class RetainedPresentation
         array $worldCanvases = [], array $assetHolds = []): bool
     {
         $this->updateFrame($text, $sprites, $viewport, $world, $canvasOverlay, $worldCanvases, $assetHolds);
+        $this->frameTrace = [];
         return $this->flush();
     }
 
@@ -348,6 +362,7 @@ final class RetainedPresentation
     public function presentCanvas(PresentationCanvas $canvas, ?PresentationWorld $world = null, array $assetHolds = []): bool
     {
         $this->updateFullCanvas($canvas, $world, $assetHolds);
+        $this->frameTrace = [];
         return $this->flush();
     }
 
@@ -535,6 +550,18 @@ final class RetainedPresentation
         $this->put('text', $id, [...$this->values['text'][$id], 'runs' => $runs]);
     }
 
+    /** @return array<string, scalar|null> */
+    private function getUploadTrace(): array
+    {
+        if (!LatencyTrace::enabled()) { return []; }
+        // Lease changes can replace a pending frame without changing its drawing.
+        if (!$this->reset && !$this->viewportChanged && array_all($this->operations,
+            static fn($op): bool => is_array($op) && ($op['kind'] ?? null) === 'asset_hold')) {
+            return $this->delivered?->trace ?? [];
+        }
+        return $this->frameTrace === [] ? [] : [...$this->frameTrace, 'drawing_frame' => $this->frame + 1];
+    }
+
     private function flush(bool $continueUpload = false, ?int $deadline = null): bool
     {
         $this->observeWriteProgress();
@@ -573,7 +600,7 @@ final class RetainedPresentation
             if ($this->upload === null) {
                 if ($this->frame === PHP_INT_MAX) { throw new OverflowException('Retained presentation sequence exhausted.'); }
                 $this->upload = new RetainedUpload($this->operations, $this->frame + 1, $this->reset,
-                    $this->reset || $this->viewportChanged, $this->viewport, $this->values, $this->textRows, $this->world);
+                    $this->reset || $this->viewportChanged, $this->viewport, $this->values, $this->textRows, $this->world, $this->getUploadTrace());
                 $this->reset = false;
                 $this->coalesced = false;
             }
@@ -614,8 +641,10 @@ final class RetainedPresentation
                     $this->queuedWorlds[$this->generation] = $this->upload->world;
                     $this->delivered = $this->upload;
                     if ($this->coalesced) { $this->reconcile = $this->upload; }
+                    $trace = $this->upload->trace;
                     $this->upload = null;
-                    LatencyTrace::record('presentation.frame.queued', ['frame' => $this->frame, 'generation' => $this->generation]);
+                    LatencyTrace::record('presentation.frame.queued', ['frame' => $this->frame, 'generation' => $this->generation,
+                        ...($trace === [] ? [] : ['composition' => $trace])]);
                     break;
                 }
                 $this->serviceTransport(); $passes++;

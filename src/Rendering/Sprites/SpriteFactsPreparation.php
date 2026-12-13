@@ -23,11 +23,12 @@ final class SpriteFactsPreparation
   public function __destruct() { $this->cancel(); }
 
   /** @param list<CanvasImage> $images */
-  public static function start(string $assetRoot, array $images): self
+  public static function start(string $assetRoot, array $images, bool $withSolidRows = false): self
   {
     $cache = PngAssetBounds::getFactsCache() ?? throw new RuntimeException('The generated sprite facts store is unavailable.');
     $request = json_encode(['assetRoot' => $assetRoot, 'cacheDirectory' => $cache->directory,
-      'images' => array_map(static fn(CanvasImage $image): array => $image->toArray(), $images)], JSON_THROW_ON_ERROR);
+      'images' => array_map(static fn(CanvasImage $image): array => $image->toArray(), $images),
+      'withSolidRows' => $withSolidRows], JSON_THROW_ON_ERROR);
     if (strlen($request) > self::MAX_REQUEST_BYTES) {
       throw new RuntimeException('Sprite facts preparation exceeded its request limit.');
     }

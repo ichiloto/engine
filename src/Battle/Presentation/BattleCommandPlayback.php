@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Ichiloto\Engine\Battle\Presentation;
 
-use Ichiloto\Engine\Animations\ActionMovement;
 use Closure;
 use Ichiloto\Engine\Animations\Timelines\CompiledEffectTimeline;
 use Ichiloto\Engine\Animations\Timelines\EffectPlaybackTiming;
@@ -41,8 +40,10 @@ final class BattleCommandPlayback implements BattleEffectPlayback
   private array $recordedHits = [];
   /** @var array<int, BattlePoseRole> Resting presentation before the command changes combat state. */
   private array $initialRestRoles = [];
-  /** @var array<int, int> Vitals held until each selected recipient's contact. */
-  private array $initialContactHp = [];
+  /** @var list<BattlePoseRole> */
+  private array $authoredConditionReactions = [];
+  /** @var array<int, array{hp: int, until: int}> Keep pre-hit vitals and pose until the recipient sees the result. */
+  private array $deferredResults = [];
   private array $reactionFrames = [];
   private ?int $impactFrame = null;
   public private(set) float $elapsedSeconds = 0;
@@ -92,12 +93,37 @@ final class BattleCommandPlayback implements BattleEffectPlayback
     }
     $this->hasAuthoredReactions = array_any($plan->timeline->playbackSegments,
       static fn(array $segment): bool => $segment['layer'] === EffectTrackType::BATTLER_REACTION->value);
+    if ($this->hasAuthoredReactions) {
+      foreach ($plan->timeline->playbackSegments as $segment) {
+        if ($segment['layer'] !== EffectTrackType::BATTLER_REACTION->value) { continue; }
+        foreach ($segment['drawCommands'] as $command) {
+          $role = BattlePoseRole::from($command['payload']['role']);
+          if ($role->isConditionPose() && !in_array($role, $this->authoredConditionReactions, true)) {
+            $this->authoredConditionReactions[] = $role;
+          }
+        }
+      }
+    }
     $this->session = new EffectPlaybackSession($plan->timeline, false);
     $this->resolve = Closure::fromCallable($resolve);
     $this->presentCue = Closure::fromCallable($presentCue);
   }
 
   public function begin(): void { $this->dispatch($this->session->takeCurrentFrameCues()); }
+
+  /** Keep the recorded pre-impact role available until its final sample has passed.
+   * @return list<BattlePoseRole>
+   */
+  public function getRetainedConditionRoles(CharacterInterface $battler): array
+  {
+    if ($this->isCompleted || !in_array($battler, $this->targets, true) && $battler !== $this->actor) { return []; }
+    $id = spl_object_id($battler);
+    $roles = in_array($battler, $this->targets, true) ? $this->authoredConditionReactions : [];
+    foreach ([$this->initialRestRoles[$id] ?? null, $this->reactions[$id] ?? null] as $role) {
+      if ($role?->isConditionPose() && !in_array($role, $roles, true)) { $roles[] = $role; }
+    }
+    return $roles;
+  }
 
   public function update(float $seconds): void
   {
@@ -136,15 +162,11 @@ final class BattleCommandPlayback implements BattleEffectPlayback
     $previous = $this->elapsedSeconds;
     $this->elapsedSeconds = min($this->getDurationSeconds() + $this->defeatStyle->getDurationSeconds(), $previous + $seconds);
     $duration = $this->session->timing->durationSeconds;
-    if ($this->flightClock === null) {
-      $advance = min($seconds, $duration);
-    } else {
-      // Absolute frame boundaries avoid subtracting nearly equal authored times
-      // when a short update reaches the far flight's exact impact.
-      $authored = min($duration, $this->flightClock->getAuthoredSeconds($this->elapsedSeconds));
-      $targetFrame = $this->session->timing->getFrameCountAt($authored);
-      $advance = max(0, $targetFrame - $this->session->currentFrame) / BattleCommandTimeline::FPS;
-    }
+    // Read the same absolute boundary as the resource sampler. Subtracting
+    // neighbouring times and accumulating fractions can leave the cue one tick behind its picture.
+    $authored = $this->flightClock?->getAuthoredSeconds($this->elapsedSeconds) ?? $this->elapsedSeconds;
+    $targetFrame = $this->session->timing->getFrameCountAt(min($duration, $authored));
+    $advance = max(0, $targetFrame - $this->session->currentFrame) / BattleCommandTimeline::FPS;
     $update = $this->session->update($advance);
     // The timing owner can enter an exact frame across binary64 subtraction drift.
     // Its cue and result clocks must then observe at least that entered frame's boundary.
@@ -174,27 +196,53 @@ final class BattleCommandPlayback implements BattleEffectPlayback
    */
   public function getResourceSampleTimes(float $until): array
   {
-    if (!is_finite($until) || $until < $this->elapsedSeconds) {
+    return iterator_to_array($this->iterateResourceSampleTimes($until), false);
+  }
+
+  /**
+   * Merge the command clock, independent result clocks and decisions as they are
+   * consumed. A picture search can stop without enumerating the rest of the move.
+   * @param list<float> $decisions
+   * @return \Generator<int, float>
+   */
+  public function iterateResourceSampleTimes(float $until, array $decisions = []): \Generator
+  {
+    $current = $this->elapsedSeconds;
+    if (!is_finite($until) || $until < $current) {
       throw new \InvalidArgumentException('Resource samples require a finite forward elapsed boundary.');
     }
-    $times = [];
-    for ($frame = $this->session->currentFrame + 1; $frame <= $this->session->totalFrames; $frame++) {
-      $at = $this->getElapsedSecondsAtFrame($frame);
-      if ($at > $until) { break; }
-      if ($at > $this->elapsedSeconds) { $times[] = $at; }
+    if ($until === $current) { return; }
+    $frame = $this->session->currentFrame + 1;
+    $end = $this->session->totalFrames;
+    $commandAt = $current;
+    $effects = $this->resultEffects;
+    $indices = [];
+    foreach ($effects as $id => $effect) {
+      $indices[$id] = $effect['timing']->getFrameCountAt(max(0, $current - $effect['start']));
     }
-    foreach ($this->resultEffects as $effect) {
-      $timing = $effect['timing'];
-      $first = max(0, $timing->getFrameCountAt(max(0, $this->elapsedSeconds - $effect['start'])));
-      for ($frame = $first; $frame <= $timing->totalFrames; $frame++) {
-        $at = $effect['start'] + $frame * $timing->secondsPerFrame;
-        if ($at > $until) { break; }
-        if ($at > $this->elapsedSeconds) { $times[] = $at; }
+    if ($decisions !== []) { rsort($decisions, SORT_NUMERIC); }
+    while ($current < $until) {
+      while ($commandAt <= $current && $frame <= $end) {
+        $commandAt = $this->getElapsedSecondsAtFrame($frame++);
       }
+      $next = $commandAt > $current ? min($commandAt, $until) : $until;
+      foreach ($effects as $id => $effect) {
+        $timing = $effect['timing'];
+        while ($indices[$id] <= $timing->totalFrames) {
+          $at = $effect['start'] + $indices[$id] * $timing->secondsPerFrame;
+          if ($at > $current) { $next = min($next, $at); break; }
+          ++$indices[$id];
+        }
+        if ($indices[$id] > $timing->totalFrames) { unset($effects[$id]); }
+      }
+      while ($decisions !== []) {
+        $at = end($decisions);
+        if ($at > $current) { $next = min($next, $at); break; }
+        array_pop($decisions);
+      }
+      $current = $next;
+      yield $current;
     }
-    if ($until > $this->elapsedSeconds) { $times[] = $until; }
-    sort($times, SORT_NUMERIC);
-    return array_values(array_unique($times, SORT_REGULAR));
   }
 
   /** Resolution, captured anchors and scheduled recipient feedback can make new image requirements known. */
@@ -245,7 +293,7 @@ final class BattleCommandPlayback implements BattleEffectPlayback
       }
     }
     $this->targetContactFrames = [];
-    $this->initialContactHp = [];
+    $this->deferredResults = [];
     $this->recordedHits = [];
     $this->defeats = $this->detachedPosePoints = $this->fallbackHitFrames = [];
     $this->resultEffects = [];
@@ -330,10 +378,17 @@ final class BattleCommandPlayback implements BattleEffectPlayback
     return $this->plan->targetContactSequence?->presentsResults ? $this->targetContactFrames : $this->fallbackHitFrames;
   }
 
-  private function isAwaitingContactResult(int $id, int $frame): bool
+  /** A staged hit can resolve before the arena shows the outcome. Keep combat state authoritative. */
+  public function deferResultUntilReaction(CharacterInterface $target, int $previousHp): void
   {
-    return !$this->cancelled && isset($this->initialContactHp[$id], $this->targetContactFrames[$id])
-      && $frame < $this->targetContactFrames[$id];
+    $this->deferredResults[spl_object_id($target)] = [
+      'hp' => $previousHp, 'until' => $this->plan->phases['reaction']['start'],
+    ];
+  }
+
+  private function isAwaitingResult(int $id, int $frame): bool
+  {
+    return !$this->cancelled && isset($this->deferredResults[$id]) && $frame < $this->deferredResults[$id]['until'];
   }
 
   public function isAwaitingFallbackHit(CharacterInterface $battler): bool
@@ -395,8 +450,8 @@ final class BattleCommandPlayback implements BattleEffectPlayback
   {
     $id = spl_object_id($battler);
     $at = $frame ?? $this->session->currentFrame;
-    if (($frame !== null || !$this->isCompleted) && $this->isAwaitingContactResult($id, $at)) {
-      return $this->initialContactHp[$id];
+    if (($frame !== null || !$this->isCompleted) && $this->isAwaitingResult($id, $at)) {
+      return $this->deferredResults[$id]['hp'];
     }
     $timeline = $this->recordedHits[$id] ?? null;
     if ($timeline === null || $this->cancelled || $at >= $this->plan->phases['return']['start']
@@ -414,7 +469,7 @@ final class BattleCommandPlayback implements BattleEffectPlayback
   {
     $rest = BattlePoseRole::getRestingRole($battler);
     $id = spl_object_id($battler);
-    if (!$this->isCompleted && $this->isAwaitingContactResult($id, $this->session->currentFrame)) {
+    if (!$this->isCompleted && $this->isAwaitingResult($id, $this->session->currentFrame)) {
       $rest = $this->initialRestRoles[$id];
       if ($battler !== $this->actor) { return $rest; }
     }
@@ -436,13 +491,13 @@ final class BattleCommandPlayback implements BattleEffectPlayback
     if ($rest === BattlePoseRole::KNOCKOUT && $this->isAwaitingFallbackHit($battler)) { return BattlePoseRole::IDLE; }
     if ($this->cancelled || $this->isCompleted || $rest === BattlePoseRole::KNOCKOUT || $rest === BattlePoseRole::CONCEDE) { return $rest; }
     if (!$reducedMotion && $this->plan->movementPoses && !$this->plan->resultsOnly && $battler === $this->actor
-      && $this->plan->movement !== ActionMovement::STATIONARY
-      && !isset($this->reactions[spl_object_id($battler)])) {
+      && !isset($this->reactions[$id])) {
       $movement = match ($this->phase) {
-        'advance', 'enter-advance', 'exit-advance' => BattlePoseRole::MOVE,
-        'return', 'enter-return', 'exit-return' => $poses?->getPose(BattlePoseRole::RETURNING) !== null ? BattlePoseRole::RETURNING : BattlePoseRole::MOVE,
+        'advance', 'enter-advance', 'exit-advance' => BattlePoseRole::getForMovement($this->plan->movement, $this->plan->travel),
+        'return', 'enter-return', 'exit-return' => BattlePoseRole::getForMovement($this->plan->movement, $this->plan->travel, returning: true),
         default => null,
       };
+      if ($movement === BattlePoseRole::RETURNING && $poses?->getPose($movement) === null) { $movement = BattlePoseRole::MOVE; }
       if ($movement !== null && $poses?->getPose($movement) !== null) { return $movement; }
     }
     if ($battler === $this->actor && $this->plan->actionPoseOverride !== null
@@ -500,10 +555,12 @@ final class BattleCommandPlayback implements BattleEffectPlayback
   private function isBoundActionPoseActive(bool $reducedMotion): bool
   {
     if ($this->plan->actionPoseOverride === null || $this->isCompleted) { return false; }
+    $phase = $this->getFlashStepPhase();
     if ($this->plan->flashStep !== null) {
-      return in_array($this->phase, ['advance', 'source', 'target', 'reaction', 'recovery', 'return'], true)
-        || ($this->plan->actionPoseOverride->guardFrame !== null && in_array($this->phase, ['guard', 'finish'], true));
+      return in_array($phase, ['advance', 'source', 'target', 'reaction', 'recovery', 'return'], true)
+        || ($this->plan->actionPoseOverride->guardFrame !== null && in_array($phase, ['guard', 'finish'], true));
     }
+    if ($this->plan->targetClockFlashWindows !== []) { return $reducedMotion && $phase === 'target'; }
     $start = $this->plan->actionPoseStartFrame;
     if ($this->plan->actionPoseEndFrame === null || in_array($this->phase, ['advance', 'enter-advance', 'exit-advance'], true)
       || ($start !== null && $this->session->currentFrame < $start)) {
@@ -531,13 +588,13 @@ final class BattleCommandPlayback implements BattleEffectPlayback
       $sequence = $this->getPoseSequence($battler, $role);
       if ($sequence !== BattlePoseSequence::MAIN) {
         // The flash-step command fits its transit clip to the phase; ordinary transitions keep their authored FPS.
-        $phase = $this->plan->phases[$this->phase];
+        $phase = $this->getFlashStepWindow($this->getFlashStepPhase());
         $fraction = ($this->session->currentFrame - $phase['start']) / $phase['length'];
         return $fraction * $pose->getSequenceSeconds($sequence);
       }
-      return max(0, ($this->session->currentFrame - $this->plan->phases['target']['start']) / BattleCommandTimeline::FPS);
+      return max(0, ($this->session->currentFrame - $this->getFlashStepWindow('target')['start']) / BattleCommandTimeline::FPS);
     }
-    if ($battler === $this->actor && in_array($role, [BattlePoseRole::MOVE, BattlePoseRole::RETURNING], true)
+    if ($battler === $this->actor && $role?->isMovementPose()
       && in_array($this->phase, ['advance', 'return', 'enter-advance', 'exit-advance', 'enter-return', 'exit-return'], true)) {
       return max(0, ($this->session->currentFrame - $this->plan->phases[$this->phase]['start']) / BattleCommandTimeline::FPS);
     }
@@ -560,14 +617,14 @@ final class BattleCommandPlayback implements BattleEffectPlayback
   public function getPoseSequence(CharacterInterface $battler, BattlePoseRole $role): BattlePoseSequence
   {
     if ($this->plan->flashStep !== null && $battler === $this->actor && $role === $this->pose) {
-      return match ($this->phase) {
+      return match ($this->getFlashStepPhase()) {
         'advance' => BattlePoseSequence::ENTRY,
         'return' => BattlePoseSequence::EXIT,
         'guard', 'finish' => BattlePoseSequence::GUARD,
         default => BattlePoseSequence::MAIN,
       };
     }
-    if ($battler !== $this->actor || !in_array($role, [BattlePoseRole::MOVE, BattlePoseRole::RETURNING], true)) {
+    if ($battler !== $this->actor || !$role->isMovementPose()) {
       return BattlePoseSequence::MAIN;
     }
     return match ($this->phase) {
@@ -577,11 +634,17 @@ final class BattleCommandPlayback implements BattleEffectPlayback
     };
   }
 
-  /** A one-shot hop spans the whole current return distance/timing without looping. */
+  /** Fit one step or hop to its travel phase, sampling the clip once. */
   public function getPoseDurationSeconds(CharacterInterface $battler, BattlePoseRole $role): ?float
   {
-    return $battler === $this->actor && $role === BattlePoseRole::RETURNING && $this->phase === 'return'
-      ? $this->plan->phases['return']['length'] / BattleCommandTimeline::FPS : null;
+    if ($battler !== $this->actor) { return null; }
+    $phase = match ($role) {
+      BattlePoseRole::WALK => 'advance',
+      BattlePoseRole::WALK_RETURN, BattlePoseRole::RETURNING => 'return',
+      default => null,
+    };
+    return $phase !== null && $this->phase === $phase
+      ? $this->plan->phases[$phase]['length'] / BattleCommandTimeline::FPS : null;
   }
 
   /** The action pose can synchronize to a release inside the target effect, before combat impact. */
@@ -889,9 +952,10 @@ final class BattleCommandPlayback implements BattleEffectPlayback
   public function getAdvanceFraction(): float
   {
     if ($this->cancelled || $this->plan->resultsOnly) { return 0; }
+    if ($this->plan->targetClockFlashWindows !== [] && $this->plan->flashStep === null) { return 0; }
     $frame = $this->session->currentFrame;
-    $advance = $this->plan->phases['advance'];
-    $return = $this->plan->phases['return'];
+    $advance = $this->getFlashStepWindow('advance');
+    $return = $this->getFlashStepWindow('return');
     $keyed = $this->plan->flashStep->placeTransitOnPoseKeys ?? false;
     if ($frame < $advance['start']) { return 0.0; }
     if ($frame < $advance['start'] + $advance['length']) {
@@ -902,6 +966,21 @@ final class BattleCommandPlayback implements BattleEffectPlayback
       return 1 - $this->getTransitFraction($frame, $return, $keyed ? BattlePoseSequence::EXIT : null);
     }
     return 1;
+  }
+
+  /** Staged movement has its own actor windows inside the effect's continuous target phase. */
+  public function getFlashStepPhase(): string
+  {
+    foreach ($this->plan->targetClockFlashWindows as $phase => $window) {
+      if ($this->session->currentFrame < $window['start'] + $window['length']) { return $phase; }
+    }
+    return $this->plan->targetClockFlashWindows === [] ? $this->phase : 'idle';
+  }
+
+  /** @return array{start:int, length:int} */
+  public function getFlashStepWindow(string $phase): array
+  {
+    return $this->plan->targetClockFlashWindows[$phase] ?? $this->plan->phases[$phase];
   }
 
   /** Pose-keyed transit holds each interior sample for its entire pose cell. */
@@ -1070,8 +1149,9 @@ final class BattleCommandPlayback implements BattleEffectPlayback
   public function getFlashStepEchoes(): array
   {
     $count = $this->plan->flashStep?->echoes ?? 0;
-    if ($count === 0 || $this->isCompleted || !in_array($this->phase, ['advance', 'return'], true)) { return []; }
-    $window = $this->plan->phases[$this->phase];
+    $phase = $this->getFlashStepPhase();
+    if ($count === 0 || $this->isCompleted || !in_array($phase, ['advance', 'return'], true)) { return []; }
+    $window = $this->getFlashStepWindow($phase);
     $stride = max(1, intdiv($window['length'], $count + 1));
     $echoes = [];
     for ($index = $count; $index >= 1; $index--) {
@@ -1091,7 +1171,9 @@ final class BattleCommandPlayback implements BattleEffectPlayback
     if ($this->plan->targetContactSequence?->presentsResults) {
       foreach ($this->targets as $target) {
         $id = spl_object_id($target);
-        $this->initialContactHp[$id] = $target->stats->currentHp;
+        if (isset($this->targetContactFrames[$id])) {
+          $this->deferredResults[$id] = ['hp' => $target->stats->currentHp, 'until' => $this->targetContactFrames[$id]];
+        }
         $this->initialRestRoles[$id] = BattlePoseRole::getRestingRole($target);
       }
     }

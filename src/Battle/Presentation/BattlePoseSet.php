@@ -20,18 +20,21 @@ final readonly class BattlePoseSet
       throw new InvalidArgumentException('Registered pose display width must be finite and within 0..16384.');
     }
     foreach ($roles as $role => $pose) {
-      if (!is_string($role) || BattlePoseRole::tryFrom($role) === null || !$pose instanceof BattlerPose) {
+      $poseRole = is_string($role) ? BattlePoseRole::tryFrom($role) : null;
+      if ($poseRole === null || !$pose instanceof BattlerPose) {
         throw new InvalidArgumentException('Battle pose sets require known role names and typed pose definitions.');
       }
-      if (($role === BattlePoseRole::MOVE->value && !$pose->loop)
-        || (in_array($role, [BattlePoseRole::MOVE->value, BattlePoseRole::RETURNING->value], true) && $pose->impactFrame !== null)) {
+      if (($poseRole === BattlePoseRole::MOVE && !$pose->loop) || ($poseRole->isMovementPose() && $pose->impactFrame !== null)) {
         throw new InvalidArgumentException('Advance poses must loop; movement poses carry no action impact anchor.');
+      }
+      if ($poseRole->isStepPose() && $pose->loop) {
+        throw new InvalidArgumentException('A walk pose plays one step and must not loop.');
       }
       if ($pose->guardFrame !== null || $pose->farPose !== null || $pose->arrivalPoses !== []) {
         throw new InvalidArgumentException('Guard frames and arrival variants belong to action pose bindings.');
       }
       if (($pose->entryFrames !== [] || $pose->exitFrames !== [])
-        && !in_array($role, [BattlePoseRole::MOVE->value, BattlePoseRole::RETURNING->value], true)) {
+        && !in_array($poseRole, [BattlePoseRole::MOVE, BattlePoseRole::RETURNING], true)) {
         throw new InvalidArgumentException('Battle pose entry/exit sequences are supported only for move and return roles.');
       }
     }

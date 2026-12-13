@@ -29,7 +29,10 @@ use Ichiloto\Engine\Rendering\Transport\Exceptions\RendererTransportException;
 use Ichiloto\Engine\Rendering\Transport\Interfaces\RendererTransportInterface;
 use Ichiloto\Engine\Rendering\Transport\ProcessRendererTransport;
 use Ichiloto\Engine\Rendering\Transport\RendererGridConfig;
+use Ichiloto\Engine\Rendering\Sprites\PngAssetPreflight;
 use Ichiloto\Engine\Rendering\Transport\RendererSessionConfig;
+use Ichiloto\Engine\Scenes\Battle\BattleScene;
+use Ichiloto\Engine\Scenes\Battle\States\BattleRunState;
 use Ichiloto\Engine\Scenes\Interfaces\SceneInterface;
 use LogicException;
 use Throwable;
@@ -56,6 +59,7 @@ final class RendererRuntime implements \Ichiloto\Engine\Rendering\Text\TextPrepa
   private int $repeatedFrameRejections = 0;
   private ?ScreenTransitionTreatment $handoffTreatment = null;
   private ?RetainedFrame $handoffFrame = null;
+  private bool $handoffOwnsOutgoingFrame = false;
   private ?RetainedFrame $sceneFrame = null;
   /** @var WeakReference<SceneInterface>|null */
   private ?WeakReference $sceneFrameSource = null;
@@ -245,7 +249,9 @@ final class RendererRuntime implements \Ichiloto\Engine\Rendering\Text\TextPrepa
   public function present(?SceneInterface $scene, ?NotificationManager $notifications = null): bool
   {
     return \Ichiloto\Engine\Rendering\Presentation\PresentationSession::runForSession(
-      $this->supports(...), fn() => $this->presentSession($scene, $notifications));
+      $this->supports(...),
+      // Readiness and composition describe one frame, even if a sheet is replaced between them.
+      fn() => PngAssetPreflight::runWithSnapshot(fn() => $this->presentSession($scene, $notifications)));
   }
 
   private function presentSession(?SceneInterface $scene, ?NotificationManager $notifications): bool
@@ -258,9 +264,13 @@ final class RendererRuntime implements \Ichiloto\Engine\Rendering\Text\TextPrepa
     if ($this->presentation === null || $this->closed) {
       throw new LogicException('Renderer presentation requires an active session.');
     }
-    $assetChanged = $this->presentation->presentAssetHolds();
+    $ready = !($scene instanceof SceneFrameReadinessInterface) || $scene->canPresentSceneFrame();
+    // A ready frame also carries its leases. Use spare capacity to start work
+    // early, keeping the last available slot for the new drawing.
+    $assetChanged = (!$ready || $this->presentation->canPreloadBeforeFrame())
+      && $this->presentation->presentAssetHolds();
     if ($assetChanged) { $this->pump(); }
-    if ($scene instanceof SceneFrameReadinessInterface && !$scene->canPresentSceneFrame()) {
+    if (!$ready) {
       LatencyTrace::end('presentation.end', $started, ['changed' => $assetChanged]);
       return $assetChanged;
     }
@@ -270,7 +280,7 @@ final class RendererRuntime implements \Ichiloto\Engine\Rendering\Text\TextPrepa
       LatencyTrace::end('presentation.overlay', $overlayStarted);
     }
     if ($this->handoffTreatment !== null && $this->handoffFrame !== null) {
-      $changed = $this->presentHandoffFrame($notifications) || $assetChanged;
+      $changed = $this->presentHandoffFrame($notifications, $this->sceneFrameSource?->get()) || $assetChanged;
       if ($changed) { $this->pump(); }
       LatencyTrace::end('presentation.end', $started, ['changed' => $changed]);
       return $changed;
@@ -289,9 +299,9 @@ final class RendererRuntime implements \Ichiloto\Engine\Rendering\Text\TextPrepa
       if ($this->handoffTreatment !== null) {
         $this->assetHolds->borrowRequests($this->handoffAssetOwner, $frame->getReferencedAssetHolds());
         $this->handoffFrame = $frame;
-        $changed = $this->presentHandoffFrame($notifications);
+        $changed = $this->presentHandoffFrame($notifications, $scene);
       } else {
-        $changed = $this->presentation->presentFrame($frame, $composition->screenOverlay);
+        $changed = $this->presentation->presentFrame($frame, $composition->screenOverlay, $this->getBattleFrameTrace($scene));
       }
       $this->sceneFrame = $frame;
       if ($this->sceneFrameSource?->get() !== $scene) {
@@ -349,6 +359,7 @@ final class RendererRuntime implements \Ichiloto\Engine\Rendering\Text\TextPrepa
     $this->assetHolds->borrowRequests($this->handoffAssetOwner, $frame->getReferencedAssetHolds());
     $this->handoffFrame = $frame;
     $this->handoffTreatment = $treatment;
+    $this->handoffOwnsOutgoingFrame = true;
     $this->handoffPhase = ScreenTransitionPhase::GATHER;
     $this->handoffProgress = 0;
   }
@@ -367,6 +378,7 @@ final class RendererRuntime implements \Ichiloto\Engine\Rendering\Text\TextPrepa
       throw new LogicException('Only a fully covered screen handoff may replace its scene.');
     }
     $this->handoffFrame = null;
+    $this->handoffOwnsOutgoingFrame = false;
     $this->assetHolds->releaseOwner($this->handoffAssetOwner);
     $this->resetText = true;
   }
@@ -375,19 +387,51 @@ final class RendererRuntime implements \Ichiloto\Engine\Rendering\Text\TextPrepa
   {
     $this->handoffTreatment = null;
     $this->handoffFrame = null;
+    $this->handoffOwnsOutgoingFrame = false;
     $this->assetHolds->releaseOwner($this->handoffAssetOwner);
     $this->resetText = true;
   }
 
-  private function presentHandoffFrame(?NotificationManager $notifications): bool
+  /** @return array<string, scalar|null> */
+  private function getBattleFrameTrace(?SceneInterface $scene): array
+  {
+    if (!LatencyTrace::enabled() || !$scene instanceof BattleScene || $scene->graphicalPresentation === null
+      || $scene->config === null) { return []; }
+    $trace = ['battle' => $scene->config->entryExecutionId,
+      'handoff' => $this->handoffTreatment === null ? null : $this->handoffPhase->value,
+      'combat' => $scene->state instanceof BattleRunState];
+    if (!$trace['combat'] || $this->handoffTreatment !== null || !isset($scene->ui->fieldWindow)) { return $trace; }
+    $playback = $scene->ui->fieldWindow->getCommandPlayback();
+    if ($playback === null) { return $trace; }
+    $tick = $playback->session->currentFrame;
+    $frames = $playback->plan->getAuthoredFramesAtCommandFrame($tick);
+    return $trace + [
+      'command_tick' => $tick,
+      'impact_tick' => $playback->plan->impactFrame,
+      'source_frame' => $frames['source'],
+      'target_frame' => $frames['target'],
+    ];
+  }
+
+  private function presentHandoffFrame(?NotificationManager $notifications, ?SceneInterface $source): bool
   {
     $frame = $this->handoffFrame ?? throw new LogicException('The handoff composition is not prepared.');
     $width = $frame->canvas?->width ?? $this->grid->columns * $this->grid->cellWidth;
     $height = $frame->canvas?->height ?? $this->grid->rows * $this->grid->cellHeight;
     // Capture only the scene. Notices remain live above the cover throughout the handoff.
     $cover = $this->handoffTreatment->compose($this->handoffPhase, $this->handoffProgress, $width, $height);
+    if ($this->handoffOwnsOutgoingFrame && $this->handoffPhase === ScreenTransitionPhase::HOLD
+      && $cover->getReferencedWorldIds() === []) {
+      // The opaque cover owns the picture now. Remove the old world and its
+      // lease borrow before the incoming scene tries to admit its artwork.
+      $frame = $this->presentation->prepareCanvas(new PresentationCanvas($width, $height,
+        viewportFit: $frame->canvas?->viewportFit ?? $cover->viewportFit));
+      $this->handoffFrame = $frame;
+      $this->handoffOwnsOutgoingFrame = false;
+      $this->assetHolds->releaseOwner($this->handoffAssetOwner);
+    }
     $overlay = $notifications?->composePresentation($cover, $width, $height) ?? $cover;
-    return $this->presentation->presentFrame($frame, $overlay);
+    return $this->presentation->presentFrame($frame, $overlay, $this->getBattleFrameTrace($source));
   }
 
   /** Negotiate pages before typing begins; the renderer never advances dialogue. */

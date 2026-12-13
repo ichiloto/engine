@@ -375,3 +375,37 @@ it('leaves room for the owner recoil before choosing a nearby clear badge slot',
   expect($rest->x + $rest->width + 5)->toBeLessThanOrEqual($behind->x)
     ->and($recoil->x - $rest->x)->toBe(3.0)->and($recoil->y)->toBe($rest->y);
 });
+
+it('reads a resting cursor body only when another battler needs badge clearance', function () {
+  $style = new BattleConditionBadgeStyle();
+  $cursor = new BattleTargetCursor(array_fill_keys(['above', 'left', 'right'],
+    new CanvasNineSlice('unused-layout-only.png', new SpriteSourceRect(0, 0, 1, 1))));
+  $actors = [new Character('First', 1, new Stats(currentHp: 100)), new Character('Second', 1, new Stats(currentHp: 100))];
+  $bodies = [new CanvasRectangle(300, 400, 120, 140), new CanvasRectangle(800, 400, 120, 140)];
+  $resting = [new CanvasRectangle(640, 350, 100, 140), new CanvasRectangle(430, 350, 120, 140)];
+  $reference = new BattleHeadAttachmentLayout();
+  $layout = new BattleHeadAttachmentLayout();
+  $calls = [];
+  $readers = [];
+  foreach ($resting as $id => $rect) {
+    $readers[$id] = static function () use ($rect, $id, &$calls): CanvasRectangle {
+      $calls[] = $id;
+      return $rect;
+    };
+  }
+  $check = static function (array $expected) use ($layout, $reference, $actors, $bodies, $style, $cursor, $resting, $readers, &$calls): void {
+    $calls = [];
+    $actual = $layout->place($actors, $bodies, 1350, 720, $style, $cursor, $readers);
+    expect($actual)->toEqual($reference->place($actors, $bodies, 1350, 720, $style, $cursor, $resting))
+      ->and($calls)->toBe($expected);
+  };
+  $check([]);
+  poisonOverlayAnchorBattler($actors[0]);
+  $check([1]);
+  poisonOverlayAnchorBattler($actors[1]);
+  $check([0, 1]);
+  $actors[0]->removeState('poison');
+  $check([0]);
+  $actors[1]->removeState('poison');
+  $check([]);
+});

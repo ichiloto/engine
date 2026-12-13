@@ -190,3 +190,40 @@ it('refuses an oversized direct retained snapshot before changing desired resour
   expect($this->sender->captureFrame()->assetHolds)->toBe($before->assetHolds)
     ->and($this->transport->sent)->toBe($sent);
 });
+
+it('traces the drawing carried through lease changes until a new picture is sent', function () {
+  $sent = [];
+  \Ichiloto\Engine\Diagnostics\LatencyTrace::configure(static function (array $row) use (&$sent): void {
+    if ($row['stage'] === 'presentation.frame.queued') { $sent[] = $row; }
+  });
+  try {
+    $frame = $this->sender->prepareCanvas($this->canvas);
+    $this->sender->presentFrame($frame, trace: ['command_tick' => 11]);
+    $this->transport->acknowledgeLatestFrame($this->sender);
+    $this->sender->presentAssetHolds([$this->request]);
+    $this->transport->acknowledgeLatestFrame($this->sender);
+    $this->sender->presentFrame($frame, assetHolds: [], trace: ['command_tick' => 12]);
+    $this->transport->acknowledgeLatestFrame($this->sender);
+    $this->sender->presentFrame($this->sender->prepareCanvas(new PresentationCanvas(80, 60)),
+      trace: ['command_tick' => 13]);
+    expect($sent)->toHaveCount(4);
+    $compositions = array_column($sent, 'composition');
+    expect(array_column($compositions, 'command_tick'))->toBe([11, 11, 11, 13])
+      ->and(array_column($compositions, 'drawing_frame'))->toBe([
+        $sent[0]['frame'], $sent[0]['frame'], $sent[0]['frame'], $sent[3]['frame'],
+      ]);
+    foreach ($this->transport->sent as $message) {
+      expect($message->payload)->not->toHaveKeys(['composition', 'command_tick', 'drawing_frame']);
+    }
+  } finally { \Ichiloto\Engine\Diagnostics\LatencyTrace::configure(); }
+});
+
+it('sends earlier image work first when a long-lived owner adds more work in the same frame', function () {
+  $presentation = new RendererPresentation($this->client, new RendererGridConfig());
+  $incoming = new stdClass();
+  $next = $this->client->assetHolds->replaceResources($incoming, [new AssetHoldResource('fixtures/next.png')])[0];
+  $later = $this->client->assetHolds->mergeResources($this->owner, ['later' => new AssetHoldResource('fixtures/later.png')])[1];
+  expect($presentation->presentAssetHolds())->toBeTrue();
+  expect(array_column(end($this->transport->sent)->payload['operations'], 'id'))
+    ->toBe([$this->request->id, $next->id, $later->id]);
+});

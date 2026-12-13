@@ -72,6 +72,21 @@ final readonly class PresentationCanvas
       ...array_merge([], ...array_map(fn(CanvasGroup $group) => $group->getOverlayProtection($this->width, $this->height), $this->groups))];
   }
 
+  /** Ordered lists expose their extremes without scanning every drawing.
+   * @return array{int, int}
+   */
+  private function getLayerRange(): array
+  {
+    $first = PHP_INT_MAX;
+    $last = PHP_INT_MIN;
+    foreach ([$this->images, $this->indicators, $this->textLayers, $this->composites, $this->labels, $this->groups] as $list) {
+      if ($list === []) { continue; }
+      $first = min($first, $list[0]->layer);
+      $last = max($last, $list[array_key_last($list)]->layer);
+    }
+    return [$first, $last];
+  }
+
   /** Stack a live screen-space layer without replacing the retained scene underneath. */
   public static function composeOverlay(?self $base, self $overlay, string $idPrefix = ''): self
   {
@@ -83,9 +98,21 @@ final readonly class PresentationCanvas
       throw new InvalidArgumentException('Canvas overlays must share their logical surface.');
     }
     $overlay = CanvasIndicatorReferences::prefixRootPaths($overlay, $idPrefix);
-    $offset = 1 + max([0, ...array_column($base->images, 'layer'), ...array_column($base->textLayers, 'layer'),
-      ...array_column($base->indicators, 'layer'), ...array_column($base->composites, 'layer'),
-      ...array_column($base->labels, 'layer'), ...array_column($base->groups, 'layer')]);
+    // A camera group can appear and disappear below a retained overlay. Keep the
+    // overlay's layer numbers stable whenever the two ranges are already ordered.
+    $top = $base->getLayerRange()[1];
+    $bottom = $overlay->getLayerRange()[0];
+    $offset = $bottom > $top ? 0 : max(0, $top) + 1 - min(0, $bottom);
+    if ($offset === 0 && $idPrefix === '') {
+      return new self($base->width, $base->height,
+        [...$base->images, ...$overlay->images], [...$base->indicators, ...$overlay->indicators],
+        CanvasTextBatch::compact([...$base->textLayers, ...$overlay->textLayers]),
+        [...$base->composites, ...$overlay->composites],
+        [...$base->getOverlayProtection(), ...$overlay->getOverlayProtection()],
+        [...$base->presentationOwners, ...$overlay->presentationOwners],
+        [...$base->labels, ...$overlay->labels], $base->viewportFit,
+        [...$base->groups, ...$overlay->groups]);
+    }
     return new self($base->width, $base->height,
       [...$base->images, ...array_map(static fn($image) => new CanvasImage($idPrefix . $image->id, $image->asset,
         $image->destination, $offset + $image->layer, $image->sourceRect, $image->opacity,

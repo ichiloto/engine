@@ -338,3 +338,30 @@ it('charges scaled reused content in child pixels and retains the aggregate inst
   expect(fn() => new PresentationCanvas(20, 20, groups: [$first, $second, new CanvasGroup('c', 0, 0, $many)]))
     ->toThrow(InvalidArgumentException::class, 'Aggregate');
 });
+
+it('retains a screen overlay when the field switches between a flat scene and camera groups', function () {
+  [$presenter, $transport] = createGroupPresenter([RendererSessionConfig::GRAPHICAL_CANVAS, RendererSessionConfig::CANVAS_GROUPS]);
+  $overlay = new PresentationCanvas(20, 20, [new CanvasImage('hud', 'hud.png', new CanvasRectangle(0, 0, 4, 4), 10)]);
+  $field = createGroupDrawing();
+  $moving = new PresentationCanvas(20, 20, groups: [new CanvasGroup('field', -2, 0, $field, 3)]);
+  $rest = new PresentationCanvas(20, 20, [...$field->images, ...$overlay->images]);
+  foreach ([$rest, PresentationCanvas::composeOverlay($moving, $overlay), $rest] as $frame) {
+    expect($presenter->presentCanvas($frame))->toBeTrue();
+    $transport->acknowledgeLatestFrame($presenter);
+  }
+  $packets = array_values(array_filter($transport->sent, fn($m) => isset($m->payload['operations'])));
+  expect($packets)->toHaveCount(3);
+  foreach (array_slice($packets, 1) as $packet) {
+    expect(array_column($packet->payload['operations'], 'id'))->not->toContain('hud');
+  }
+});
+
+it('stacks the entire overlay when a signed child layer overlaps the base', function () {
+  $field = new PresentationCanvas(20, 20, groups: [new CanvasGroup('field', 0, 0, createGroupDrawing(), 7)]);
+  $overlay = new PresentationCanvas(20, 20, [new CanvasImage('hud', 'hud.png', new CanvasRectangle(0, 0, 4, 4), 12)],
+    groups: [new CanvasGroup('shadow', 0, 0, createGroupDrawing(), -2)]);
+  $combined = PresentationCanvas::composeOverlay($field, $overlay, 'ui-');
+  expect(array_column($combined->groups, 'id'))->toBe(['field', 'ui-shadow'])
+    ->and($combined->groups[1]->layer)->toBeGreaterThan(7)
+    ->and($combined->images[0]->layer - $combined->groups[1]->layer)->toBe(14);
+});

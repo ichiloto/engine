@@ -33,6 +33,33 @@ it('retains outgoing and scene resources until a small replacement cohort is rea
   $this->window->release(); expect($this->leases->getDesiredRequests())->toBe($shared);
 });
 
+it('keeps declaration order for new holds and retains their IDs when the same resources are reordered', function () {
+  $resources = [$this->a, $this->b];
+  usort($resources, static fn($a, $b) => $b->getKey() <=> $a->getKey());
+  expect($this->window->selectResources($resources, 0))->toBe(AssetHoldPreparationState::WAITING);
+  $requests = $this->window->getPendingRequests();
+  expect(array_column($requests, 'resource'))->toBe($resources);
+  replyAssetWindow($this->leases, $requests);
+  expect($this->window->selectResources(array_reverse($resources), 1))->toBe(AssetHoldPreparationState::READY)
+    ->and($this->window->getCurrentRequests())->toBe($requests);
+});
+
+it('keeps the outgoing holds while a required ready cohort awaits a second prerequisite', function () {
+  $this->window->selectResources([$this->a], 0);
+  replyAssetWindow($this->leases, $this->window->getPendingRequests());
+  $this->window->selectResources([$this->a], 1);
+  $current = $this->window->getCurrentRequests();
+  expect($this->window->selectResources([$this->b], 2, activateWhenReady: false))->toBe(AssetHoldPreparationState::WAITING);
+  $incoming = $this->window->getPendingRequests();
+  replyAssetWindow($this->leases, $incoming);
+  expect($this->window->selectResources([$this->b], 3, activateWhenReady: false))->toBe(AssetHoldPreparationState::READY)
+    ->and($this->window->getCurrentRequests())->toBe($current)
+    ->and($this->window->getPendingRequests())->toBe($incoming);
+  expect($this->window->selectResources([$this->b], 4))->toBe(AssetHoldPreparationState::READY)
+    ->and($this->window->getCurrentRequests())->toBe($incoming)
+    ->and($this->window->getPendingRequests())->toBe([]);
+});
+
 it('rechecks changed-file feedback after a cohort was initially ready', function () {
   $this->window->selectResources([$this->a], 0);
   $requests = $this->window->getPendingRequests(); replyAssetWindow($this->leases, $requests);

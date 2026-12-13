@@ -20,7 +20,10 @@ try {
   $request = json_decode($bytes, true, 16, JSON_THROW_ON_ERROR);
   $images = array_map(CanvasImage::fromArray(...), $request['images']);
   PngAssetBounds::setFactsCache(new PngAssetFactsCache($request['cacheDirectory']));
-  foreach (PngAssetBounds::getVisibleBoundsForImages($request['assetRoot'], $images) as $index => $result) {
+  $results = ($request['withSolidRows'] ?? false)
+    ? PngAssetBounds::getSolidRowsForImages($request['assetRoot'], $images)
+    : PngAssetBounds::getVisibleBoundsForImages($request['assetRoot'], $images);
+  foreach ($results as $index => $result) {
     if ($result['diagnostic'] !== null) {
       throw new RuntimeException($images[$index]->asset . ': ' . $result['diagnostic']);
     }

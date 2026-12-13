@@ -35,9 +35,10 @@ final class AssetHoldWindow
    * @param array<string|int, AssetHoldResource> $resources
    * @param list<AssetHoldRequest> $sharedRequests Scene or other independently owned live requests.
    */
-  public function selectResources(array $resources, float $now, array $sharedRequests = []): AssetHoldPreparationState
+  public function selectResources(array $resources, float $now, array $sharedRequests = [],
+    bool $activateWhenReady = true): AssetHoldPreparationState
   {
-    return $this->prepareResources($resources, $now, $sharedRequests, true);
+    return $this->prepareResources($resources, $now, $sharedRequests, true, $activateWhenReady);
   }
 
   /** Describe the matching required cohort while its refusal evidence is still held.
@@ -63,7 +64,8 @@ final class AssetHoldWindow
   }
 
   /** @param array<string|int, AssetHoldResource> $resources @param list<AssetHoldRequest> $sharedRequests */
-  private function prepareResources(array $resources, float $now, array $sharedRequests, bool $activate): AssetHoldPreparationState
+  private function prepareResources(array $resources, float $now, array $sharedRequests, bool $required,
+    bool $activateWhenReady = true): AssetHoldPreparationState
   {
     if ($this->closed) { throw new LogicException('A released asset window cannot select resources.'); }
     if (!is_finite($now) || ($this->lastPoll !== null && $now < $this->lastPoll)) {
@@ -77,7 +79,7 @@ final class AssetHoldWindow
       // Repainting the current cohort must not cancel an independently preparing lookahead.
       return self::readState($this->current);
     }
-    if ($this->pendingResources != $resources || ($activate && $this->declinedPrefetch !== null)) {
+    if ($this->pendingResources != $resources || ($required && $this->declinedPrefetch !== null)) {
       $this->clearPending();
     }
     if ($this->declinedPrefetch !== null) { return $this->declinedPrefetch; }
@@ -85,11 +87,11 @@ final class AssetHoldWindow
       $this->pending = new AssetHoldPreparation($this->leases, $resources, $now, null,
         [...$sharedRequests, ...($this->current?->scope->getRequests() ?? [])]);
       $this->pendingResources = $resources;
-      $this->pendingIsPrefetch = !$activate;
+      $this->pendingIsPrefetch = !$required;
     }
-    if ($activate) { $this->pendingIsPrefetch = false; }
+    if ($required) { $this->pendingIsPrefetch = false; }
     $state = $this->pollPendingAt($this->pending, $now);
-    if ($state !== AssetHoldPreparationState::READY || !$activate) { return $state; }
+    if ($state !== AssetHoldPreparationState::READY || !$required || !$activateWhenReady) { return $state; }
     $outgoing = $this->current;
     $this->current = $this->pending;
     $this->currentResources = $this->pendingResources;
@@ -132,6 +134,19 @@ final class AssetHoldWindow
   /** @return list<AssetHoldRequest> */
   public function getPendingRequests(): array { return $this->pending?->scope->getRequests() ?? []; }
 
+  /** A capacity retry is safe only for the incoming set and only for budget refusals. */
+  public function isPendingOverBudget(array $resources): bool
+  {
+    if ($this->pending === null || $this->pendingResources != self::indexResources($resources)) { return false; }
+    $blocked = false;
+    foreach ($this->pending->getStatuses() as $status) {
+      if ($status->state !== AssetHoldState::REFUSED) { continue; }
+      if ($status->reason !== AssetHoldReason::OVER_BUDGET) { return false; }
+      $blocked = true;
+    }
+    return $blocked;
+  }
+
   /** A changed semantic plan retires only its speculative incoming cohort. */
   public function clearPending(): void
   {
@@ -162,7 +177,7 @@ final class AssetHoldWindow
       }
       $indexed[$resource->getKey()] = $resource;
     }
-    ksort($indexed);
+    // Resource maps compare by key and value. Keep declaration order for the renderer worker.
     return $indexed;
   }
 }

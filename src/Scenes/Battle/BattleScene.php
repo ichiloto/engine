@@ -3,6 +3,7 @@
 namespace Ichiloto\Engine\Scenes\Battle;
 
 use Ichiloto\Engine\Core\Clocks\RuntimeClock;
+use Ichiloto\Engine\Diagnostics\LatencyTrace;
 use Ichiloto\Engine\Progression\TutorialStartContext;
 
 use Ichiloto\Engine\UI\Presentation\MenuPresentationCatalog;
@@ -20,16 +21,21 @@ use Ichiloto\Engine\Events\Interpreter\ModalEventPresentation;
 use Ichiloto\Engine\Scenes\Battle\States\BattleEventState;
 use Ichiloto\Engine\Battle\Presentation\BattleCanvasUiAdapter;
 use Ichiloto\Engine\Battle\Presentation\BattleCanvasLayout;
+use Ichiloto\Engine\Battle\Presentation\BattleArtworkPreparation;
+use Ichiloto\Engine\Battle\Presentation\BattleArtworkResidency;
+use Ichiloto\Engine\Battle\Presentation\BattleFormationArtwork;
+use Ichiloto\Engine\Battle\Presentation\BattleOpeningArtwork;
 use Ichiloto\Engine\Battle\Presentation\BattlePresentationCatalog;
+use Ichiloto\Engine\Battle\Presentation\BattlerPose;
 use Ichiloto\Engine\Battle\Presentation\GraphicalBattlePresentation;
 use Ichiloto\Engine\Battle\Presentation\GraphicalBattleHud;
 use Ichiloto\Engine\Battle\Presentation\BattleHudSnapshot;
 use Ichiloto\Engine\Battle\Presentation\BattleResultsSkin;
 use Ichiloto\Engine\Audio\AudioManager;
 use Ichiloto\Engine\Battle\Presentation\BattleResultsPlayback;
+use Ichiloto\Engine\Battle\Presentation\BattleProgression;
 use Ichiloto\Engine\Battle\Presentation\GraphicalBattleResults;
 use Ichiloto\Engine\Battle\Presentation\BattlePauseSkin;
-use Ichiloto\Engine\Battle\Presentation\GraphicalBattlePause;
 use Ichiloto\Engine\IO\InputManager;
 use Ichiloto\Engine\UI\Accessibility;
 use Ichiloto\Engine\UI\Modal\ModalManager;
@@ -65,8 +71,8 @@ use Override;
 use Ichiloto\Engine\Util\Debug;
 use RuntimeException;
 use Throwable;
-use Ichiloto\Engine\Rendering\Assets\{AssetHoldPreparation, AssetHoldPreparationState};
-use Ichiloto\Engine\Rendering\Assets\AssetHoldReadiness;
+use Ichiloto\Engine\Rendering\Assets\AssetHoldPreparation;
+use Ichiloto\Engine\Rendering\Assets\AssetHoldPrefetch;
 use Ichiloto\Engine\Rendering\Presentation\SceneFrameReadinessInterface;
 use Ichiloto\Engine\Rendering\Transport\Exceptions\RendererTransportException;
 use Ichiloto\Engine\Scenes\Game\GameScene;
@@ -96,9 +102,14 @@ class BattleScene extends AbstractScene implements CanvasProviderInterface, Play
   public private(set) ?BattleResultsPlayback $resultsPlayback = null;
   public private(set) ?BattlePauseSkin $pauseSkin = null;
   private ?PresentationCanvas $resultsBattlefield = null;
+  private ?AssetHoldPreparation $resultsArtwork = null;
   private ?PresentationFallbackReport $fallbackReport = null;
   /** The battle owns these leases through pause, commands and results, until stop or reconfiguration. */
   private ?AssetHoldPreparation $battleAssetPreparation = null;
+  private ?BattleFormationArtwork $formationArtwork = null;
+  private ?RendererTransportException $battleArtworkFailure = null;
+  private bool $entryArtworkReady = false;
+  private ?BattleOpeningArtwork $openingArtwork = null;
   private bool $battleResourceDeclarationQueued = false;
   private ?\Ichiloto\Engine\Battle\Presentation\BattleEffectResources $battleEffectResources = null;
   /** @var list<string> Actual skin/control bindings declared before optional render preparation. */
@@ -113,7 +124,7 @@ class BattleScene extends AbstractScene implements CanvasProviderInterface, Play
   {
     $rewards = $this->result?->rewards;
     if ($rewards === null) { return; }
-    $this->resultsPlayback?->releaseCounterTick();
+    $this->endResults();
     $layout = $this->graphicalPresentation?->layout ?? $this->battleUiLayout;
     if ($this->resultsSkin !== null && $layout !== null) {
       $field = array_values(array_filter(BattleCanvasUiAdapter::collect($this, $layout, true),
@@ -136,6 +147,11 @@ class BattleScene extends AbstractScene implements CanvasProviderInterface, Play
         $this->presentationFallbacks->report($message, $failure);
         $this->resultsBattlefield = null;
       }
+      if ($this->resultsBattlefield !== null && $runtime !== null) {
+        $actors = array_map(static fn(BattleProgression $award): string => $award->after->actorId, $rewards->progression);
+        $this->resultsArtwork = BattleArtworkResidency::prepareSkin($runtime,
+          $this->resultsSkin->getAssetPaths($actors), $this->getBattleResourceRequests());
+      }
     }
     // Only the graphical results animate their counts; the terminal projection shows final values.
     $this->resultsPlayback = new BattleResultsPlayback($rewards, Accessibility::prefersReducedMotion(),
@@ -152,7 +168,7 @@ class BattleScene extends AbstractScene implements CanvasProviderInterface, Play
     }
     if ($this->state instanceof BattleVictoryState || $this->state instanceof BattleDefeatState) {
       if ($this->resultsPlayback !== null) {
-        return $this->resultsPlayback->isComplete() && !$this->resultsPlayback->isExiting()
+        return $this->canPresentResultsFrame() && $this->resultsPlayback->isComplete() && !$this->resultsPlayback->isExiting()
           ? PlayActivity::PLAYING : PlayActivity::PRESENTING;
       }
       return ($this->resultWindow?->isComplete() ?? true) ? PlayActivity::PLAYING : PlayActivity::PRESENTING;
@@ -162,6 +178,8 @@ class BattleScene extends AbstractScene implements CanvasProviderInterface, Play
 
   public function endResults(): void
   {
+    $this->resultsArtwork?->release();
+    $this->resultsArtwork = null;
     $this->resultsPlayback?->releaseCounterTick();
     $this->resultsPlayback = null;
     $this->resultsBattlefield = null;
@@ -196,15 +214,23 @@ class BattleScene extends AbstractScene implements CanvasProviderInterface, Play
     return $this->resultsPlayback !== null && $this->resultsSkin !== null && $this->resultsBattlefield !== null;
   }
 
+  public function canPresentResultsFrame(): bool
+  {
+    return BattleArtworkResidency::pollReadiness($this->resultsArtwork, 'Results');
+  }
+
   public function getPresentationCanvas(): ?PresentationCanvas
   {
     if ($this->state instanceof BattlePauseState) { return $this->state->canvas(); }
     if ($this->hasGraphicalResults()) {
+      if (!$this->canPresentResultsFrame()) { return $this->resultsBattlefield; }
       try {
         return GraphicalBattleResults::frame($this->resultsBattlefield, $this->resultsSkin, $this->resultsPlayback,
           $this->findControlsTheme($this->getGame()->getRendererRuntime()?->getAssetRoot()));
       } catch (\InvalidArgumentException|RuntimeException $failure) {
         $this->presentationFallbacks->report('Results presentation retains terminal: ' . $failure->getMessage(), $failure);
+        $this->resultsArtwork?->release();
+        $this->resultsArtwork = null;
         $this->resultsPlayback->releaseCounterTick();
         $this->resultsBattlefield = null;
       }
@@ -256,10 +282,21 @@ class BattleScene extends AbstractScene implements CanvasProviderInterface, Play
       ?->supports(RendererSessionConfig::ASSET_HOLDS) ?? false;
   }
 
+  private ?AssetHoldPrefetch $entryBackdropPrefetch = null;
+
+  /** Promote the transition's exact backdrop through the scene's regular resource preparation. */
+  public function prepareWithEntryBackdrop(AssetHoldPrefetch $prefetch): void
+  {
+    $this->entryBackdropPrefetch = $prefetch;
+    try { $this->advanceBattleResourcePreparation(); }
+    finally { $this->entryBackdropPrefetch = null; }
+  }
+
   /** Transition and direct-entry updates share this one scene-owned preparation path. */
   public function advanceBattleResourcePreparation(): void
   {
     if ($this->battleResourceDeclarationQueued) { $this->prepareBattleResources(); }
+    $this->openingArtwork?->advance();
   }
 
   /** Declare the scene-owned artwork before the first command; unsubscribed renderers retain their existing path. */
@@ -275,19 +312,66 @@ class BattleScene extends AbstractScene implements CanvasProviderInterface, Play
         $additional[$resource->getKey()] = $resource;
       }
       $effects = $this->getBattleEffectResources();
-      $resources = $this->graphicalPresentation?->collectBattleResources($additional, $effects) ?? $additional;
-      if ($resources === []) { return; }
-      $this->battleAssetPreparation = new AssetHoldPreparation($runtime->assetHolds,
-        $resources, RuntimeClock::getSeconds(), null);
+      $resources = $this->graphicalPresentation?->collectPersistentResources($additional, $effects) ?? $additional;
+      if ($resources !== []) {
+        $now = RuntimeClock::getSeconds();
+        $prefetch = $this->entryBackdropPrefetch;
+        $this->battleAssetPreparation = $prefetch?->usesLeases($runtime->assetHolds)
+          ? $prefetch->prepareResources($resources, $now, null)
+          : new AssetHoldPreparation($runtime->assetHolds, $resources, $now, null);
+      }
+      if ($this->graphicalPresentation !== null) {
+        $this->formationArtwork = new BattleFormationArtwork($this->graphicalPresentation, $runtime->assetHolds);
+        $this->pollFormationArtwork();
+      }
+      LatencyTrace::record('battle.entry.holds_declared',
+        ['battle' => $this->config?->entryExecutionId, 'resources' => count($this->getBattleResourceRequests())]);
+      if ($this->graphicalPresentation !== null && $effects !== null && $this->config !== null) {
+        $this->openingArtwork = new BattleOpeningArtwork(
+          $this->graphicalPresentation, $effects,
+          [...$this->config->partyRoster->battlers, ...$this->config->troop->members->toArray()]);
+      }
     } catch (\InvalidArgumentException|RuntimeException $failure) {
-      throw new RendererTransportException('Battle resource preparation failed: ' . $failure->getMessage(), previous: $failure);
+      $this->releaseBattleResources();
+      throw $this->battleArtworkFailure = new RendererTransportException(
+        'Battle resource preparation failed: ' . $failure->getMessage(), previous: $failure);
     }
   }
 
   /** @return list<\Ichiloto\Engine\Rendering\Assets\AssetHoldRequest> */
   public function getBattleResourceRequests(): array
   {
-    return $this->battleAssetPreparation?->scope->getRequests() ?? [];
+    return array_values(array_column([
+      ...($this->battleAssetPreparation?->scope->getRequests() ?? []),
+      ...($this->formationArtwork?->getRequests() ?? []),
+    ], null, 'id'));
+  }
+
+  public function pollFormationArtwork(): bool
+  {
+    if ($this->battleArtworkFailure !== null) { throw $this->battleArtworkFailure; }
+    try {
+      $playback = isset($this->ui->fieldWindow) ? $this->ui->fieldWindow->getCommandPlayback() : null;
+      return $this->formationArtwork?->pollReadiness($this->battleAssetPreparation?->scope->getRequests() ?? [],
+        $playback) ?? true;
+    } catch (\InvalidArgumentException|RuntimeException|RendererTransportException $failure) {
+      $this->releaseBattleResources();
+      throw $this->battleArtworkFailure = $failure instanceof RendererTransportException ? $failure
+        : new RendererTransportException('Battle formation resource preparation failed: ' . $failure->getMessage(), previous: $failure);
+    }
+  }
+
+  /** @param list<BattlerPose> $poses */
+  public function takeOpeningArtworkPreparation(CharacterInterface $actor, array $poses,
+    bool $requiresLandingRows = false): ?BattleArtworkPreparation
+  {
+    $opening = $this->openingArtwork;
+    $this->openingArtwork = null;
+    if ($requiresLandingRows) {
+      $opening?->cancel();
+      return null;
+    }
+    return $opening?->take($actor, $poses);
   }
 
   /** Battle-owned authored binding resolver shared by entry and semantic command focus. */
@@ -306,17 +390,17 @@ class BattleScene extends AbstractScene implements CanvasProviderInterface, Play
   {
     if ($this->battleResourceDeclarationQueued) { return false; }
     $preparation = $this->battleAssetPreparation;
-    if ($preparation === null) { return true; }
-    $state = $preparation->pollAt(RuntimeClock::getSeconds());
-    $readiness = $preparation->scope->getReadiness();
-    if ($state === AssetHoldPreparationState::WAITING || $readiness === AssetHoldReadiness::WAITING) { return false; }
-    if ($state !== AssetHoldPreparationState::READY || $readiness === AssetHoldReadiness::REFUSED
-      || $readiness === AssetHoldReadiness::UNSUPPORTED) {
-      $failureState = $readiness === AssetHoldReadiness::REFUSED ? AssetHoldPreparationState::REFUSED : $state;
-      $detail = $preparation->describeFailure($failureState);
-      // Retain the failed/cancelled barrier; a caller catching the session error cannot turn it into success.
-      $preparation->release();
-      throw new RendererTransportException('Battle resource preparation failed: ' . $detail);
+    $formationReady = $this->pollFormationArtwork();
+    try {
+      if (!BattleArtworkResidency::pollReadiness($preparation, 'Battle') || !$formationReady) { return false; }
+    } catch (RendererTransportException $failure) {
+      $this->releaseBattleResources();
+      throw $this->battleArtworkFailure = $failure;
+    }
+    if ($preparation === null && $this->formationArtwork === null) { return true; }
+    if (!$this->entryArtworkReady) {
+      $this->entryArtworkReady = true;
+      LatencyTrace::record('battle.entry.holds_ready', ['battle' => $this->config?->entryExecutionId]);
     }
     return true;
   }
@@ -324,15 +408,22 @@ class BattleScene extends AbstractScene implements CanvasProviderInterface, Play
   /** The shared runtime retains the covered frame instead of submitting any unready battle art. */
   public function canPresentSceneFrame(): bool
   {
-    return $this->pollBattleResourcePreparation()
-      && ($this->state instanceof BattlePauseState || !isset($this->ui) || $this->ui->canPresentCommandFrame());
+    if ($this->state instanceof BattlePauseState) { return $this->state->canPresentFrame(); }
+    if (!$this->pollBattleResourcePreparation()) { return false; }
+    return $this->canPresentResultsFrame() && (!isset($this->ui) || $this->ui->canPresentCommandFrame());
   }
 
   private function releaseBattleResources(): void
   {
+    $this->battleArtworkFailure = null;
     $this->battleResourceDeclarationQueued = false;
+    $this->entryArtworkReady = false;
+    $this->formationArtwork?->release();
+    $this->formationArtwork = null;
     $this->battleAssetPreparation?->release();
     $this->battleAssetPreparation = null;
+    $this->openingArtwork?->cancel();
+    $this->openingArtwork = null;
     $this->battleEffectResources = null;
     if (isset($this->ui)) { $this->ui->releaseActionPrefetch(); }
   }
@@ -342,6 +433,7 @@ class BattleScene extends AbstractScene implements CanvasProviderInterface, Play
   {
     if ($this->state instanceof BattleStartState && $this->getGame()->getRendererRuntime() !== null
       && $this->pollBattleResourcePreparation()) {
+      LatencyTrace::record('battle.entry.combat_released', ['battle' => $this->config?->entryExecutionId]);
       $this->setState($this->runState);
     }
   }
@@ -500,9 +592,7 @@ class BattleScene extends AbstractScene implements CanvasProviderInterface, Play
     $frame = $retained?->canvas ?? $frame;
     $this->pauseState->retainFrame($frame, $retained);
     try {
-      if ($frame !== null && $this->pauseSkin !== null && $runtime !== null) {
-        GraphicalBattlePause::preflight($this->pauseSkin, $runtime->getAssetRoot(), $frame->images);
-      }
+      $this->pauseState->prepareArtwork();
     } catch (\Throwable $failure) {
       $this->pauseState->exit();
       throw $failure;
@@ -637,24 +727,18 @@ class BattleScene extends AbstractScene implements CanvasProviderInterface, Play
         throw new RuntimeException('An explicit battleArena requires a battle presentation catalog.');
       }
       if ($catalog !== null) {
-        $actorIds = array_map(static fn($member): string => $member instanceof \Ichiloto\Engine\Entities\Character
-          ? $member->actorId : $member->name, $config->party->participants->toArray());
         $uiAssetPaths = [...($catalog->ui?->skin?->getAssetPaths() ?? []),
-          ...($catalog->pause?->getAssetPaths() ?? []), ...($catalog->results?->getAssetPaths($actorIds) ?? []),
           ...($this->findControlsTheme($runtime->getAssetRoot())?->getControlAssetPaths() ?? [])];
         $presentation = GraphicalBattlePresentation::prepare($config, $catalog, $runtime->getAssetRoot(),
           ProjectConfig::findForGame($this->getGame()));
         $layout = $presentation?->layout ?? $catalog->ui;
         $resultsSkin = $catalog->results;
         $pauseSkin = $catalog->pause;
-        $entryImages = null;
         if ($pauseSkin !== null) {
           try {
             if ($layout === null || $layout->width < 520 || $layout->height < 320) {
               throw new RuntimeException('The Pause skin requires a battle canvas of at least 520 by 320.');
             }
-            GraphicalBattlePause::preflight($pauseSkin, $runtime->getAssetRoot(),
-              $entryImages ??= $presentation?->frame()->images ?? []);
           } catch (Throwable $failure) {
             if ($runtime->supports(RendererSessionConfig::ASSET_HOLDS)) { throw $failure; }
             (new PresentationFallbackReport())->report(
@@ -671,8 +755,6 @@ class BattleScene extends AbstractScene implements CanvasProviderInterface, Play
               RendererSessionConfig::CANVAS_CLIP_OPACITY, RendererSessionConfig::CANVAS_GLYPH_EFFECTS] as $capability) {
               if (!$runtime->supports($capability)) { throw new RuntimeException('Results require negotiated ' . $capability); }
             }
-            $resultsSkin = GraphicalBattleResults::prepareCatalog($resultsSkin, $runtime->getAssetRoot(),
-              $entryImages ??= $presentation?->frame()->images ?? []);
           }
         } catch (Throwable $failure) {
           if ($runtime->supports(RendererSessionConfig::ASSET_HOLDS)) { throw $failure; }

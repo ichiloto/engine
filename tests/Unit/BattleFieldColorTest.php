@@ -121,3 +121,21 @@ it('keeps random access sampling pure and refuses a source lane owning field col
   expect($states[0])->toBe($states[1])->toBe($states[6])->toBe($states[7])->and($states[5])->toBeNull()
     ->and($states[3])->toBe(['field'=>null,'battlers'=>null,'effects'=>[]]);
 });
+
+it('samples the first and last pictures of each visible palette hold in its own motion mode', function () {
+  $data = fieldColorSource();
+  $data['tracks'][] = ['id' => 'quiet', 'type' => 'field-color', 'motion' => 'reduced',
+    'keyframes' => [['frame' => 9, 'duration' => 1, 'payload' => fieldColorPalette()]]];
+  $effect = $this->colorLibrary->compile('palette-boundaries', $data, true);
+  $plan = new BattleCommandTimeline(new BattleTurnTimings(.1, .1, .1, .1, .1, .1, .1), target: $effect);
+  $exposures = static function (array $samples) use ($plan): array {
+    $result = [];
+    foreach ($samples as $frame) {
+      $result[$plan->getCommandFrameForAuthoredFrame('target', $frame)] =
+        $plan->getCommandFrameForAuthoredFrame('target', $frame + 1);
+    }
+    return $result;
+  };
+  expect($plan->getCinematicTransitionExposures(false))->toBe($exposures([0, 2, 3, 4, 5, 6, 7, 8]))
+    ->and($plan->getCinematicTransitionExposures(true))->toBe($exposures([9, 10]));
+});

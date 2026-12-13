@@ -89,7 +89,7 @@ it('validates transition source lists against the shared sheet and existing per-
 it('permits optional transition clips only on the supported movement lifecycle roles', function () {
   foreach (BattlePoseRole::cases() as $role) {
     foreach (['entryFrames', 'exitFrames'] as $field) {
-      $pose = new BattlerPose('pose.png', ...['columns' => 2, $field => [1, 0]]);
+      $pose = new BattlerPose('pose.png', ...['columns' => 2, 'loop' => !$role->isStepPose(), $field => [1, 0]]);
       if (in_array($role, [BattlePoseRole::MOVE, BattlePoseRole::RETURNING], true)) {
         expect((new BattlePoseSet([$role->value => $pose]))->getPose($role))->toBe($pose);
       } else {
@@ -97,7 +97,7 @@ it('permits optional transition clips only on the supported movement lifecycle r
           ->toThrow(InvalidArgumentException::class, 'entry/exit');
       }
     }
-    expect((new BattlePoseSet([$role->value => new BattlerPose('pose.png')]))->getPose($role))->not->toBeNull();
+    expect((new BattlePoseSet([$role->value => new BattlerPose('pose.png', loop: !$role->isStepPose())]))->getPose($role))->not->toBeNull();
   }
   expect(fn() => new BattlePoseSet(['move' => new BattlerPose('pose.png', loop: false, entryFrames: [0])]))
     ->toThrow(InvalidArgumentException::class, 'must loop');

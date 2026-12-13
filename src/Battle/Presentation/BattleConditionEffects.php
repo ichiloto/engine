@@ -23,6 +23,7 @@ final class BattleConditionEffects
   private array $bindings = [];
   private array $diagnostics = [];
   private readonly BattleConditionSlots $slots;
+  private readonly bool $hasInterceptionBindings;
 
   public static function createFromConfig(EffectTimelineLibrary $library, ?ConfigInterface $configuration = null): self
   {
@@ -56,6 +57,7 @@ final class BattleConditionEffects
       }
       foreach ($roles as $role => $effect) { $this->bind('stat:' . $stat . ':' . $role, $effect); }
     }
+    $this->hasInterceptionBindings = ($bindings['interceptions'] ?? []) !== [];
   }
 
   private function bind(string $key, mixed $effect): void
@@ -83,7 +85,7 @@ final class BattleConditionEffects
     return $this->loadTimeline('interception:' . $stateId, $presentation, loop: false);
   }
 
-  /** Configured future states and stat stages own resources even before the condition is active.
+  /** Every authored binding, including currently inactive conditions, for inspection and validation.
    * @return list<CompiledEffectTimeline>
    */
   public function getDeclaredTimelines(): array
@@ -94,6 +96,27 @@ final class BattleConditionEffects
       $timelines[$id] = $timeline;
     }
     return array_values($timelines);
+  }
+
+  /** @param list<CharacterInterface> $battlers @return list<string> */
+  public function getActiveLoopIds(array $battlers): array
+  {
+    if ($this->bindings === []) { return []; }
+    $ids = [];
+    foreach ($battlers as $battler) {
+      if (!$battler->isFighting) { continue; }
+      foreach (BattlerConditions::getEntries($battler) as $entry) {
+        $id = $this->bindings[$entry['key']] ?? null;
+        if ($id !== null) { $ids[$id] = $id; }
+      }
+    }
+    return array_values($ids);
+  }
+
+  /** Result effects can start after resolution even when the command has no other graphics. */
+  public function hasInterceptionBindings(): bool
+  {
+    return $this->hasInterceptionBindings;
   }
 
   /** Loads an authored timeline without the runtime fallback, for authoring validation. */

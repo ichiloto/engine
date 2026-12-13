@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use Ichiloto\Engine\Animations\ActionMovement;
 use Ichiloto\Engine\Battle\BattleTurnTimings;
 use Ichiloto\Engine\Battle\Presentation\{BattleCommandTimeline, BattleCommandPlayback, BattlePoseRole, BattlePoseSequence, BattlePoseSet, BattlerPose, BattleTravelPlan};
 use Ichiloto\Engine\Entities\{Character, Stats};
@@ -14,7 +15,7 @@ it('separates stationary entry and exit sequences from constant-speed run and ho
   $poses = new BattlePoseSet(['move' => $move, 'return' => $hop, 'attack' => $attack]);
   $travel = new BattleTravelPlan([[900,400],[400,400]],350,400,-1,500,1000);
   $plan = new BattleCommandTimeline(new BattleTurnTimings(.1,.1,.1,.1,.1,.1,.1), actionPose: $attack,
-    movementPoses: true, travel: $travel, movePose: $move, returnPose: $hop);
+    movementPoses: true, travel: $travel, movePose: $move, returnPose: $hop, movement: ActionMovement::RUN_TO_TARGET);
   expect($plan->phases['advance']['length'])->toBe(120)->and($plan->phases['return']['length'])->toBe(60)
     ->and($plan->phases['recovery']['length'])->toBeGreaterThan(0);
   $actor = new Character('Synthetic', 1, new Stats(currentHp: 100, totalHp: 100));
@@ -68,7 +69,9 @@ it('cancels or yields to knockout during stationary entry without leaving a trav
   $actor = new Character('Synthetic', 1, new Stats(currentHp: 100, totalHp: 100));
   $move = new BattlerPose('pose.png', entryFrames: [0,0,0]);
   $poses = new BattlePoseSet(['move' => $move]);
-  $plan = new BattleCommandTimeline(new BattleTurnTimings(.1,.1,.1,.1,.1,.1,.1), movementPoses:true, movePose:$move);
+  $travel = new BattleTravelPlan([[900, 400], [400, 400]], 350, 400, -1, 500, 1000);
+  $plan = new BattleCommandTimeline(new BattleTurnTimings(.1,.1,.1,.1,.1,.1,.1),
+    movementPoses: true, travel: $travel, movePose: $move, movement: ActionMovement::RUN_TO_TARGET);
   $playback = new BattleCommandPlayback($plan,$actor,[],BattlePoseRole::ATTACK,static fn() => null,static fn() => null);
   $playback->begin(); $playback->update(.1);
   expect($playback->phase)->toBe('enter-advance')->and($playback->getAdvanceFraction())->toBe(0.0);

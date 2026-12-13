@@ -58,6 +58,10 @@ class BattleVictoryState extends BattleSceneState
    */
   public function execute(?SceneStateContext $context = null): void
   {
+    if (!$this->scene->canPresentResultsFrame()) {
+      $this->resetClockBoundary = true;
+      return;
+    }
     if (($playback = $this->scene->resultsPlayback) !== null) {
       $playback->update($this->resetClockBoundary ? 0 : max(0, Time::getDeltaTime()));
       $this->resetClockBoundary = false;

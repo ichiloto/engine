@@ -15,6 +15,7 @@ use InvalidArgumentException;
  */
 class EffectPlaybackSession
 {
+  private EffectSegmentIndex $segmentIndex;
   protected float $accumulatedSeconds = 0.0;
   protected bool $currentFrameCuesPending = true;
 
@@ -49,6 +50,7 @@ class EffectPlaybackSession
     $playback = is_array($timeline->defaults['playback'] ?? null)
       ? $timeline->defaults['playback']
       : [];
+    $this->segmentIndex = new EffectSegmentIndex($timeline->playbackSegments);
     $this->timing = new EffectPlaybackTiming($timeline, $speed, $secondsPerFrame, $phaseDurationSeconds);
     $this->totalFrames = $this->timing->totalFrames;
     $this->fps = $this->timing->fps;
@@ -113,14 +115,11 @@ class EffectPlaybackSession
   /** @return array<int, array<string, mixed>> */
   public function getActiveSegments(?int $frame = null): array
   {
-    $frame ??= $this->currentFrame;
-
-    return array_values(array_filter(
-      $this->timeline->playbackSegments,
-      static fn(array $segment): bool =>
-        $frame >= intval($segment['startFrame'] ?? -1)
-        && $frame <= intval($segment['endFrame'] ?? -1)
-    ));
+    // Tooling can replace the compiled drawings during inspection.
+    if ($this->segmentIndex->segments !== $this->timeline->playbackSegments) {
+      $this->segmentIndex = new EffectSegmentIndex($this->timeline->playbackSegments);
+    }
+    return $this->segmentIndex->getActiveSegmentsAt($frame ?? $this->currentFrame);
   }
 
   /**

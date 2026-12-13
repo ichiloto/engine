@@ -20,18 +20,35 @@ final class BattleRectangleRoute
   public static function findRoute(array $start, array $end, array $allowed, array $obstacles,
     bool $allowOccludedDeparture = false): ?array
   {
+    return self::findPreferredRoute($start, [$end], $allowed, $obstacles, $allowOccludedDeparture);
+  }
+
+  /**
+   * A single visibility search finds the shortest route to the first reachable
+   * destination in the caller's preference order.
+   * @param array{float, float} $start
+   * @param list<array{float, float}> $destinations
+   * @param array{float, float, float, float} $allowed
+   * @param list<array{float, float, float, float}> $obstacles
+   * @return list<array{float, float}>|null
+   */
+  public static function findPreferredRoute(array $start, array $destinations, array $allowed, array $obstacles,
+    bool $allowOccludedDeparture = false): ?array
+  {
     if (count($obstacles) > self::MAX_OBSTACLES
-      || !self::contains($allowed, $start) || !self::contains($allowed, $end)
-      || (!$allowOccludedDeparture && self::isOccupied($start, $obstacles)) || self::isOccupied($end, $obstacles)) {
+      || !self::contains($allowed, $start) || (!$allowOccludedDeparture && self::isOccupied($start, $obstacles))) {
       return null;
     }
+    $destinations = array_values(array_filter($destinations,
+      static fn(array $end): bool => self::contains($allowed, $end) && !self::isOccupied($end, $obstacles)));
+    if ($destinations === []) { return null; }
     // An attached visual effect can leave a body that covers its origin. Only its first segment can pass through it.
     $departureObstacles = $allowOccludedDeparture
       ? array_filter($obstacles, static fn(array $box): bool => !self::isOccupied($start, [$box])) : $obstacles;
-    if (self::canJoin($start, $end, $departureObstacles)) {
-      return [$start, $end];
+    if (self::canJoin($start, $destinations[0], $departureObstacles)) {
+      return [$start, $destinations[0]];
     }
-    $points = [$start, $end];
+    $points = [$start];
     // Axis-aligned unions turn only at rectangle corners. Clamped corners also expose arena intersections.
     // Keep the original obstacles for collision: clipping them would create a false passage along arena edges.
     foreach ([...$obstacles, $allowed] as [$left, $top, $right, $bottom]) {
@@ -44,27 +61,42 @@ final class BattleRectangleRoute
     $distances = array_fill(0, count($points), INF);
     $previous = $visited = [];
     $distances[0] = 0.0;
+    $destination = count($destinations);
+    $destinationDistance = INF;
+    $lastVertex = null;
     while (true) {
       $current = null;
       $best = INF;
       foreach ($distances as $index => $distance) {
         if (!isset($visited[$index]) && $distance < $best) { $current = $index; $best = $distance; }
       }
-      if ($current === null) { return null; }
-      if ($current === 1) { break; }
+      if ($current === null || ($destination === 0 && $best >= $destinationDistance)) { break; }
       $visited[$current] = true;
+      $from = $points[$current];
+      $walls = $current === 0 ? $departureObstacles : $obstacles;
+      foreach ($destinations as $index => $end) {
+        if ($index > $destination) { break; }
+        $distance = $best + hypot($end[0] - $from[0], $end[1] - $from[1]);
+        if (($index < $destination || $distance < $destinationDistance) && self::canJoin($from, $end, $walls)) {
+          $destination = $index;
+          $destinationDistance = $distance;
+          $lastVertex = $current;
+          break;
+        }
+      }
       foreach ($points as $next => $point) {
         if (isset($visited[$next])) { continue; }
-        $distance = $best + hypot($point[0] - $points[$current][0], $point[1] - $points[$current][1]);
-        if ($distance < $distances[$next] && self::canJoin($points[$current], $point,
-          $current === 0 ? $departureObstacles : $obstacles)) {
+        $distance = $best + hypot($point[0] - $from[0], $point[1] - $from[1]);
+        if ($distance < $distances[$next] && self::canJoin($from, $point, $walls)) {
           $distances[$next] = $distance;
           $previous[$next] = $current;
         }
       }
     }
-    $route = [];
-    for ($index = 1; ; $index = $previous[$index]) {
+    if ($lastVertex === null) { return null; }
+    $end = $destinations[$destination];
+    $route = $lastVertex !== 0 && $points[$lastVertex] == $end ? [] : [$end];
+    for ($index = $lastVertex; ; $index = $previous[$index]) {
       $route[] = $points[$index];
       if ($index === 0) { break; }
     }

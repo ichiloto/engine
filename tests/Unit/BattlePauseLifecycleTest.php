@@ -4,6 +4,8 @@ use Assegai\Collections\ItemList;
 use Ichiloto\Engine\Battle\Engines\ActiveTime\ActiveTimeBattleEngine;
 use Ichiloto\Engine\Battle\Interfaces\BattleEngineContextInterface;
 use Ichiloto\Engine\Battle\Presentation\BattlePauseMenu;
+use Ichiloto\Engine\Battle\Presentation\BattlePauseSkin;
+use Ichiloto\Engine\Core\Clocks\RuntimeClock;
 use Ichiloto\Engine\Battle\UI\BattleScreen;
 use Ichiloto\Engine\Core\Game;
 use Ichiloto\Engine\Core\Time;
@@ -19,11 +21,14 @@ use Ichiloto\Engine\IO\InputManager;
 use Ichiloto\Engine\IO\InputSources\InputSourceInterface;
 use Ichiloto\Engine\Rendering\Camera;
 use Ichiloto\Engine\Rendering\Presentation\Canvas\CanvasImage;
+use Ichiloto\Engine\Rendering\Presentation\Canvas\CanvasNineSlice;
 use Ichiloto\Engine\Rendering\Presentation\Canvas\CanvasRectangle;
 use Ichiloto\Engine\Rendering\Presentation\Canvas\CanvasTextLayer;
 use Ichiloto\Engine\Rendering\Presentation\Canvas\PresentationCanvas;
 use Ichiloto\Engine\Rendering\Presentation\PresentationColor;
 use Ichiloto\Engine\Rendering\Presentation\PresentationTextRun;
+use Ichiloto\Engine\Rendering\Presentation\SpriteSourceRect;
+use Ichiloto\Engine\Rendering\Assets\{AssetHoldFeedback, AssetHoldPreparation, AssetHoldResource};
 use Ichiloto\Engine\Rendering\Transport\RendererGridConfig;
 use Ichiloto\Engine\Scenes\Battle\BattleConfig;
 use Ichiloto\Engine\Scenes\Battle\BattleScene;
@@ -46,6 +51,7 @@ use Tests\Support\Rendering\RetainedFrameState;
 require_once __DIR__ . '/../Support/ManualRuntimeClock.php';
 require_once __DIR__ . '/../Support/Input/FakeRendererTransport.php';
 require_once __DIR__ . '/../Support/Rendering/RetainedFrameState.php';
+require_once __DIR__ . '/../Support/Rendering/GraphicalSpriteFixtures.php';
 
 final class PauseInputFixture implements InputSourceInterface
 {
@@ -92,6 +98,7 @@ final class PauseBattleFixture extends BattleScene
   public float $now = 0;
   public int $baseFrames = 0;
   public bool $graphical = false;
+  public bool $formationReady = true;
   public ?PresentationCanvas $graphicalFrame = null;
   public function __construct(PauseGameFixture $game)
   {
@@ -126,6 +133,8 @@ final class PauseBattleFixture extends BattleScene
     $this->setState($this->runState);
     $this->start();
   }
+  public function pollFormationArtwork(): bool { return $this->formationReady; }
+
   public function getPresentationCanvas(): ?PresentationCanvas
   {
     if ($this->state instanceof BattlePauseState) { return parent::getPresentationCanvas(); }
@@ -196,6 +205,28 @@ it('retains real ATB startup context gauges queue and actions across repeated pa
   new ReflectionProperty(Time::class, 'deltaTime')->setValue(null, 0.01);
   pauseKey($this->scene, $this->source);
   expect($engine->runs)->toBe(1)->and($engine->snapshot()[2] - $before[2])->toBe(0.01);
+});
+
+it('does not advance combat time while replacement artwork is waiting or when it first becomes ready', function () {
+  $engine = $this->game->engine;
+  $before = $engine->snapshot();
+  $delta = new ReflectionProperty(Time::class, 'deltaTime');
+  $delta->setValue(null, 20.0);
+  $this->scene->formationReady = false;
+  pauseKey($this->scene, $this->source);
+  pauseKey($this->scene, $this->source, KeyCode::P);
+  expect($this->scene->state)->toBe($this->scene->pauseState);
+  pauseKey($this->scene, $this->source, KeyCode::ENTER, .2);
+  pauseKey($this->scene, $this->source, KeyCode::P);
+  pauseKey($this->scene, $this->source, KeyCode::ENTER, .2);
+  expect($this->scene->state)->toBe($this->scene->runState);
+  pauseKey($this->scene, $this->source);
+  $this->scene->formationReady = true;
+  pauseKey($this->scene, $this->source);
+  expect($engine->snapshot())->toBe($before)->and($engine->runs)->toBe(0);
+  $delta->setValue(null, .01);
+  pauseKey($this->scene, $this->source);
+  expect($engine->runs)->toBe(1)->and($engine->snapshot()[2] - $before[2])->toBe(.01);
 });
 
 it('reuses Config without entering the field and returns Config focus with opening and closing input consumed', function () {
@@ -363,6 +394,65 @@ it('disposes partial entry without touching a Console layer it never acquired', 
   $this->scene->stop();
   expect($pause->hasOwnedResources())->toBeFalse()->and($menu->isClosed())->toBeTrue()
     ->and(Console::snapshot()->rows[0])->toStartWith('unrelated owner');
+});
+
+it('waits for Pause artwork before opening its menu and preserves the shared field lease on close', function () {
+  $root = createTestDirectory('battle-pause-residency');
+  \Tests\Support\Rendering\writeTestPng($root . '/shared.png', 8, 8);
+  \Tests\Support\Rendering\writeTestPng($root . '/pause.png', 8, 8);
+  $transport = new FakeRendererTransport();
+  $capabilities = ['graphical_canvas', 'sprite_source_rect', 'asset_holds'];
+  $transport->batches[] = [RendererEvent::fromJson(json_encode(['protocol' => 2, 'type' => 'ready',
+    'capabilities' => $capabilities], JSON_THROW_ON_ERROR))];
+  $runtime = new RendererRuntime(new RendererRuntimeConfig(new RendererProcessConfig(['fixture']), $root,
+    requiredCapabilities: $capabilities), $transport);
+  $this->game->useRendererRuntime($runtime);
+  $this->scene->graphical = true;
+  $field = $this->scene->graphicalFrame = new PresentationCanvas(1350, 720,
+    [new CanvasImage('arena', 'shared.png', new CanvasRectangle(0, 0, 1350, 720))]);
+  $shared = new CanvasNineSlice('shared.png', new SpriteSourceRect(0, 0, 8, 8));
+  $panel = new CanvasNineSlice('pause.png', new SpriteSourceRect(0, 0, 8, 8));
+  $skin = new BattlePauseSkin(['panel' => $panel] + array_fill_keys(BattlePauseSkin::TEXTURES, $shared),
+    array_fill_keys(BattlePauseSkin::COLORS, PresentationColor::rgb(220, 220, 220)));
+  new ReflectionProperty(BattleScene::class, 'pauseSkin')->setValue($this->scene, $skin);
+  $acknowledge = static function (array $requests) use ($runtime): void {
+    $runtime->assetHolds->applyFeedback(AssetHoldFeedback::fromArray(['holds' =>
+      array_map(static fn($r): array => ['id' => $r->id, 'revision' => $r->revision,
+        'attempt' => 1, 'state' => 'held', 'regionBytes' => 256, 'baseBytes' => 0], $requests),
+      'holdCapacity' => createTestAssetHoldCapacity(0, 0)]));
+  };
+  $entry = null;
+  try {
+    $runtime->start('Pause artwork fixture', 135, 36);
+    $entry = new AssetHoldPreparation($runtime->assetHolds, [new AssetHoldResource('shared.png')],
+      RuntimeClock::getSeconds(), null);
+    new ReflectionProperty(BattleScene::class, 'battleAssetPreparation')->setValue($this->scene, $entry);
+    $acknowledge($entry->requests);
+    $before = $this->game->engine->snapshot();
+    $this->scene->pauseBattle();
+    $desired = $runtime->assetHolds->getDesiredRequests();
+    expect(array_map(static fn($r) => $r->resource->asset, $desired))->toBe(['shared.png', 'pause.png'])
+      ->and($desired[0])->toBe($entry->requests[0])
+      ->and($this->scene->canPresentSceneFrame())->toBeFalse()
+      ->and($this->scene->getPresentationCanvas()->toArray())->toBe($field->toArray());
+    pauseKey($this->scene, $this->source, KeyCode::ENTER, 60);
+    expect($this->scene->pauseState->menu->isClosed())->toBeTrue()
+      ->and($this->game->engine->snapshot())->toBe($before);
+    $acknowledge($desired);
+    pauseKey($this->scene, $this->source, KeyCode::ENTER, 60);
+    expect($this->scene->pauseState->menu->opacity())->toBe(0.0)
+      ->and($this->scene->pauseState->menu->isReady())->toBeFalse();
+    pauseKey($this->scene, $this->source, null, 0.2);
+    expect($this->scene->pauseState->menu->isReady())->toBeTrue()
+      ->and(array_column($this->scene->getPresentationCanvas()->images, 'asset'))->toContain('pause.png');
+    $this->scene->resumeBattle();
+    expect($runtime->assetHolds->getDesiredRequests())->toBe($entry->requests)
+      ->and($this->game->engine->snapshot())->toBe($before);
+  } finally {
+    $this->scene->pauseState->exit();
+    $entry?->release();
+    $runtime->shutdown();
+  }
 });
 
 it('makes only owned Config and unskinned Pause cells opaque over the retained battlefield', function () {

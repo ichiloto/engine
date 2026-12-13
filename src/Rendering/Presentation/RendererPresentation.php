@@ -40,6 +40,8 @@ final class RendererPresentation
     if ($newSession) { $this->warnedNormalizedSourcePrecision = false; }
   }
 
+  public function canPreloadBeforeFrame(): bool { return $this->retained->canPreloadBeforeFrame(); }
+
   public function hasPendingUpload(): bool { return $this->retained->hasPendingUpload(); }
 
   public function isAwaitingGeneration(int $generation): bool { return $this->retained->isAwaitingGeneration($generation); }
@@ -78,13 +80,15 @@ final class RendererPresentation
     });
   }
 
-  public function presentFrame(RetainedFrame $frame, ?PresentationCanvas $screenOverlay = null): bool
+  /** @param array<string, scalar|null> $trace Local diagnostic context. */
+  public function presentFrame(RetainedFrame $frame, ?PresentationCanvas $screenOverlay = null, array $trace = []): bool
   {
     return PresentationSession::runForSession($this->client->supports(...), fn() =>
-      $this->presentPreparedFrame($frame, $screenOverlay));
+      $this->presentPreparedFrame($frame, $screenOverlay, $trace));
   }
 
-  private function presentPreparedFrame(RetainedFrame $frame, ?PresentationCanvas $screenOverlay): bool
+  /** @param array<string, scalar|null> $trace */
+  private function presentPreparedFrame(RetainedFrame $frame, ?PresentationCanvas $screenOverlay, array $trace): bool
   {
     $this->retained->assertOwnsFrame($frame);
     $this->validateCameraMotion($frame->viewport);
@@ -104,7 +108,7 @@ final class RendererPresentation
     $this->validateCanvasFrame([...($canvas === null ? [] : [$canvas]),
       ...array_map(static fn($group) => $group->canvas, $frame->worldCanvases)]);
     $this->assetHolds->borrowRequests($this->visibleAssetOwner, $frame->getReferencedAssetHolds());
-    return $this->retained->presentFrame($frame, $screenOverlay, $this->getSessionAssetHolds());
+    return $this->retained->presentFrame($frame, $screenOverlay, $this->getSessionAssetHolds(), $trace);
   }
 
   /**
@@ -199,8 +203,16 @@ final class RendererPresentation
   /** @return list<\Ichiloto\Engine\Rendering\Assets\AssetHoldRequest> */
   private function getSessionAssetHolds(): array
   {
-    return $this->client->supports(RendererSessionConfig::ASSET_HOLDS)
-      ? $this->assetHolds->getDesiredRequests() : [];
+    if (!$this->client->supports(RendererSessionConfig::ASSET_HOLDS)) { return []; }
+
+    // The worker admits new holds in wire order. Revisions preserve the order
+    // of requests across owners, even when an older owner adds work last.
+    $requests = $this->assetHolds->getDesiredRequests();
+    if (count($requests) > 1) {
+      $revisions = array_column($requests, 'revision');
+      array_multisort($revisions, SORT_ASC, SORT_NUMERIC, $requests);
+    }
+    return $requests;
   }
 
   /** Preload traffic is independent of drawing readiness and never waits for a worker. */
