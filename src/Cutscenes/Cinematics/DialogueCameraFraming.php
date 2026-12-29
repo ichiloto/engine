@@ -23,8 +23,8 @@ final class DialogueCameraFraming
   private ?string $assetRoot = null;
   private array $notes = [];
   private ?object $scope = null;
-  /** @var list<FieldSpriteBounds> */
-  private array $safeAreas = [];
+  private bool $hasDialogueFrame = false;
+
   /** @var array{?FieldViewport, int, int}|array{} */
   private array $viewportLayout = [];
   private string $diagnosticKey = '';
@@ -37,8 +37,8 @@ final class DialogueCameraFraming
   public function clear(): void
   {
     $this->scene->camera->clearFraming($this, $this->getMotionSeconds());
+    $this->hasDialogueFrame = false;
     $this->diagnostic = null;
-    $this->safeAreas = [];
   }
 
   public function reset(): void
@@ -136,34 +136,41 @@ final class DialogueCameraFraming
     $bounds = $this->collectSubjectBounds($subjects, $view);
     if (array_any($lines, static fn($line): bool => $line->context->skitId !== null)
       || $subjects === []) { $this->clear(); return; }
-    $hasOverlay = $scene->cinematicPresentation?->overlayPresentation !== null;
-    if ($line === null && !$hasOverlay) {
-      if ($scene->cinematicController->getCurrentFramingScope() !== null && $this->safeAreas === []) {
-        $this->safeAreas = [$visible];
+    $root = $view === null ? null : $scene->getFieldAssetRoot();
+    $width = $view === null ? $screenWidth : $view->grid->columns * $view->grid->cellWidth;
+    $height = $view === null ? $screenHeight : $view->grid->rows * $view->grid->cellHeight;
+    $overlayBounds = $scene->cinematicPresentation?->getProtectedOverlayBounds($width, $height, $root, $view?->grid) ?? [];
+    if ($line === null && $overlayBounds === []) {
+      if ($scene->cinematicController->getCurrentFramingScope() !== null) {
+        $this->frameSubjects($bounds, $visible, [$visible]);
+      } elseif ($this->hasDialogueFrame) {
+        // Between lines the cast can leave the shot without moving the camera.
+        $scene->camera->holdFraming($this);
+      } else {
+        $this->clear();
       }
-      if ($this->safeAreas !== []) { $this->frameSubjects($bounds, $visible); }
       return;
     }
-    if ($line !== null) { $this->diagnosticKey .= ':' . $line->speaker; }
+    // Only a dialogue shot persists through a gap between lines.
+    $this->hasDialogueFrame = $line !== null;
+    if ($line !== null) {
+      $this->diagnosticKey .= ':' . $line->speaker;
+    }
     if ($view !== null) {
-      $root = $scene->getFieldAssetRoot();
       if ($root !== $this->assetRoot) {
         $this->assetRoot = $root;
         $this->dialogue = $root === null ? null : new DialogueScenePresentation($root);
       }
-      $width = $view->grid->columns * $view->grid->cellWidth;
-      $height = $view->grid->rows * $view->grid->cellHeight;
-      $protected = [];
+      $protected = $overlayBounds;
       foreach ($lines as $activeLine) {
         $areas = $this->dialogue?->getProtectedBounds($activeLine, $width, $height);
         if ($areas === null) { $this->clear(); return; }
         array_push($protected, ...$areas);
       }
-      array_push($protected, ...($scene->cinematicPresentation?->getProtectedOverlayBounds(
-        $width, $height, $root, $view->grid) ?? []));
+
       $tile = FieldViewport::TILE_SIZE * $view->zoom;
       // Preserve pixel edges for the camera's integer-cell origin calculation.
-      $this->safeAreas = array_map(static fn(CanvasRectangle $area): FieldSpriteBounds => new FieldSpriteBounds(
+      $safeAreas = array_map(static fn(CanvasRectangle $area): FieldSpriteBounds => new FieldSpriteBounds(
         ($area->x - $view->surfaceOffsetX) / $tile, ($area->y - $view->surfaceOffsetY) / $tile,
         ($area->x + $area->width - $view->surfaceOffsetX) / $tile,
         ($area->y + $area->height - $view->surfaceOffsetY) / $tile),
@@ -174,13 +181,13 @@ final class DialogueCameraFraming
         $rect = $owner->getPresentationBounds();
         return new CanvasRectangle($rect->getX(), $rect->getY(), $rect->getWidth(), $rect->getHeight());
       }, $owners);
-      array_push($protected, ...($scene->cinematicPresentation?->getProtectedOverlayBounds($screenWidth, $screenHeight) ?? []));
+      array_push($protected, ...$overlayBounds);
       $safe = self::findSafeArea($protected, $screenWidth, $screenHeight);
-      $this->safeAreas = $safe === null ? [] : [
+      $safeAreas = $safe === null ? [] : [
         new FieldSpriteBounds($visible->left, $safe->y, $visible->right, $safe->y + $safe->height),
       ];
     }
-    $this->frameSubjects($bounds, $visible);
+    $this->frameSubjects($bounds, $visible, $safeAreas);
   }
 
   private function getMotionSeconds(): float
@@ -188,10 +195,10 @@ final class DialogueCameraFraming
     return $this->scene->canPresentCameraMotion() ? self::TRANSITION_SECONDS : 0.0;
   }
 
-  private function frameSubjects(array $bounds, FieldSpriteBounds $visible): void
+  private function frameSubjects(array $bounds, FieldSpriteBounds $visible, array $safeAreas): void
   {
     $group = FieldSpriteBounds::join($bounds);
-    if ($group === null || !$this->scene->camera->frameBoundsInAreas($this, $group, $this->safeAreas, $this->getMotionSeconds(),
+    if ($group === null || !$this->scene->camera->frameBoundsInAreas($this, $group, $safeAreas, $this->getMotionSeconds(),
         visibleArea: $visible)) {
       $this->reportFailure();
     } else { $this->diagnostic = null; }

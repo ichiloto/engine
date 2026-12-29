@@ -73,6 +73,20 @@ it('releases only its own framing lease and retains the return transition across
   expect($camera->presentationMotion)->toBe($return);
 });
 
+it('holds the dialogue origin only until the camera receives an authored move', function () {
+  $camera = new Camera(makeCameraTestScene(), 10, 8, worldSpace: array_fill(0, 60, str_repeat('.', 80)));
+  $owner = new stdClass();
+  $camera->frameBounds($owner, new FieldSpriteBounds(20, 20, 24, 24), new FieldSpriteBounds(0, 0, 10, 6));
+  $framed = $camera->getWorldOrigin();
+  $camera->holdFraming($owner);
+  expect($camera->getWorldOrigin())->toBe($framed)->and($camera->isFramed)->toBeTrue();
+  $camera->moveTo(30, 30);
+  $camera->holdFraming(new stdClass());
+  expect($camera->isFramed)->toBeTrue();
+  $camera->holdFraming($owner);
+  expect($camera->isFramed)->toBeFalse()->and($camera->getWorldOrigin())->toBe(['x' => 30, 'y' => 30]);
+});
+
 it('clears automatic motion for authored positioning, snap mode and world or viewport changes', function () {
   $rows = array_fill(0, 60, str_repeat('.', 80));
   $camera = new Camera(makeCameraTestScene(), 10, 8, worldSpace: $rows);

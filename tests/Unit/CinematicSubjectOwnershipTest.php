@@ -1682,6 +1682,20 @@ it('frames the real current conversation cast clear of dialogue in graphical and
   new ReflectionProperty(GameScene::class, 'dialogueFraming')->setValue($this->scene, $framing);
   $framing->update();
   expect($this->scene->camera->isFramed)->toBeTrue()->and($framing->diagnostic)->toBeNull();
+  // Automatic narration must release its camera even after a conversation.
+  $this->scene->getUI()->dismiss($owner);
+  $this->scene->getUI()->commitPresentationChanges();
+  $framing->update();
+  expect($this->scene->camera->isFramed)->toBeTrue();
+  $this->scene->cinematicPresentation->showOverlay('narration', 'The scene continues.');
+  $framing->update();
+  expect($framing->diagnostic)->toBeNull()->and($this->scene->camera->isFramed)->toBeTrue();
+  $this->scene->cinematicPresentation->clearOverlay();
+  $framing->update();
+  expect($this->scene->camera->isFramed)->toBeFalse();
+  $this->scene->getUI()->present($owner);
+  $framing->update();
+  expect($this->scene->camera->isFramed)->toBeTrue()->and($framing->diagnostic)->toBeNull();
   $origin = $this->scene->camera->getWorldOrigin();
   expect($this->scene->camera->presentationMotion !== null)->toBe($cameraMotion);
   if ($graphical) {
@@ -1722,6 +1736,11 @@ it('frames the real current conversation cast clear of dialogue in graphical and
   $this->scene->getUI()->dismiss($owner); $this->scene->getUI()->commitPresentationChanges(); $framing->update();
   expect($this->scene->camera->isFramed)->toBeTrue()->and($this->scene->camera->getWorldOrigin())->toBe($origin);
   expect($this->scene->camera->presentationMotion)->toBe($heldMotion);
+  // A speaker may leave the shot after the box closes. Only an explicit phase tracks the cast then.
+  new ReflectionProperty($this->npc, 'position')->setValue($this->npc, new Vector2(46, 2));
+  $framing->update();
+  expect($framing->diagnostic)->toBeNull()->and($this->scene->camera->getWorldOrigin())->toBe($origin)
+    ->and($this->scene->camera->presentationMotion)->toBe($heldMotion);
   $this->scene->eventInterpreter->failActiveSession('End synthetic conversation.'); $framing->update();
   expect($this->scene->camera->isFramed)->toBeFalse()->and($this->scene->camera->followsPlayer)->toBeTrue()
     ->and($this->scene->camera->position)->toEqual($this->scene->camera->positionForFocus($this->player->position))
