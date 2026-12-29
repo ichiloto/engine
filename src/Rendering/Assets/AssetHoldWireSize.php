@@ -22,20 +22,24 @@ final class AssetHoldWireSize
   public static function getPutBytes(AssetHoldRequest $request): int
   {
     $value = ['revision' => $request->revision, 'reread' => $request->reread, ...$request->resource->toArray()];
-    $adjustment = 0;
-    $countFractions = static function (array $data) use (&$countFractions, &$adjustment): array {
-      foreach ($data as $key => $number) {
-        if (is_array($number)) { $data[$key] = $countFractions($number); }
-        elseif (is_float($number)) {
-          $adjustment += self::getNumberBytes($number) - 1;
-          $data[$key] = 0;
-        }
-      }
-      return $data;
-    };
-    $operation = $countFractions(['op' => 'put', 'kind' => 'asset_hold', 'id' => $request->id, 'value' => $value]);
+    $adjustment = self::replaceFloatsWithZero($value);
+    $operation = ['op' => 'put', 'kind' => 'asset_hold', 'id' => $request->id, 'value' => $value];
     return strlen(json_encode($operation, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
       | JSON_UNESCAPED_LINE_TERMINATORS | JSON_THROW_ON_ERROR)) + $adjustment;
+  }
+
+  /** Return the bytes omitted by using one-byte placeholders for the renderer's decimal values. */
+  private static function replaceFloatsWithZero(array &$data): int
+  {
+    $adjustment = 0;
+    foreach ($data as $key => $number) {
+      if (is_array($number)) { $adjustment += self::replaceFloatsWithZero($data[$key]); }
+      elseif (is_float($number)) {
+        $adjustment += self::getNumberBytes($number) - 1;
+        $data[$key] = 0;
+      }
+    }
+    return $adjustment;
   }
 
   /** The brightness/fade boundary keeps its existing fraction-only validation. */

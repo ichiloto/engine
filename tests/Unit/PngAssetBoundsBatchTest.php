@@ -43,10 +43,6 @@ it('decodes each missing sheet once, releases it before the next, and rereads re
   $source = dirname(__DIR__, 2) . '/src';
   $program = <<<'CODE'
 namespace Ichiloto\Engine\Rendering\Sprites {
-  function hash_file(string $algorithm, string $path): string|false {
-    $GLOBALS['revisionReads']++;
-    return \hash_file($algorithm, $path);
-  }
   function imagecreatefromstring(string $bytes): \GdImage|false {
     $GLOBALS['decodeCount']++;
     $live = count(array_filter($GLOBALS['decodedRefs'], static fn($ref) => $ref->get() !== null));
@@ -64,6 +60,9 @@ namespace {
     new \Ichiloto\Engine\Rendering\Sprites\PngAssetFactsCache($root . '/generated'));
 
   $GLOBALS['revisionReads'] = $GLOBALS['decodeCount'] = $GLOBALS['maxOtherLive'] = 0; $GLOBALS['decodedRefs'] = [];
+  \Ichiloto\Engine\Diagnostics\LatencyTrace::configure(static function (array $record): void {
+    if ($record['stage'] === 'png.content_revision') { $GLOBALS['revisionReads']++; }
+  });
   $write = static function (string $path, int $inset): void {
     $sheet = imagecreate(96, 16);
     $clear = imagecolorallocate($sheet, 0, 0, 0); imagecolortransparent($sheet, $clear);

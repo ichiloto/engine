@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Ichiloto\Engine\Battle\Presentation;
 
 use Closure;
-use Ichiloto\Engine\Rendering\Assets\{AssetHoldLeases, AssetHoldPrefetch, AssetHoldPreparation, AssetHoldPreparationState, AssetHoldWindow};
+use Ichiloto\Engine\Rendering\Assets\{AssetHoldLeases, AssetHoldLimitException, AssetHoldPrefetch, AssetHoldPreparation, AssetHoldPreparationState, AssetHoldWindow};
 use Ichiloto\Engine\Rendering\Transport\Exceptions\RendererTransportException;
 use InvalidArgumentException;
 
@@ -144,7 +144,7 @@ final class BattleCommandResourceStream
     if ($this->waitingAt !== null) { return; }
     $current = $this->playback->elapsedSeconds;
     $this->prefetchNextPicture($current, $now);
-    if ($current > 0 && $this->firstScaledFrame !== null
+    if (!$this->window->prefetchOverBudget && $current > 0 && $this->firstScaledFrame !== null
       && ($this->lookaheadAt ?? $current) < $this->playback->getElapsedSecondsAtFrame($this->firstScaledFrame)) {
       // The next picture goes first on the shared worker.
       $this->fieldPrefetch->advance(fn(): array => [...($this->sharedRequests)(), ...$this->window->getCurrentRequests()]);
@@ -212,6 +212,11 @@ final class BattleCommandResourceStream
   private function selectRequiredResourcesAt(float $seconds, float $now, bool $activateWhenReady = true): AssetHoldPreparationState
   {
     $resources = $this->resourcesAt($seconds);
+    if ($this->waitingAt === null && $this->lookaheadAt !== null && $seconds >= $this->lookaheadAt
+      && $this->window->isPendingOverBudget($resources)) {
+      // Give the first required attempt the space that speculation lacked.
+      $this->releaseFutureWork($seconds);
+    }
     if ($this->followingAt !== null && $this->lookaheadAt !== null && $seconds >= $this->lookaheadAt) {
       $state = $this->window->prefetchResources($resources, $now, $this->shareAt($seconds));
       if ($state !== AssetHoldPreparationState::READY && $state !== AssetHoldPreparationState::WAITING
@@ -221,11 +226,17 @@ final class BattleCommandResourceStream
         $this->clearFollowing();
       }
     }
-    $state = $this->window->selectResources($resources, $now, $this->shareAt($seconds), $activateWhenReady);
-    if ($state === AssetHoldPreparationState::REFUSED && $this->window->isPendingOverBudget($resources)
-      && $this->releaseFutureWork($seconds)) {
-      // A late refusal can arrive after the incoming picture became required.
-      // Keep the displayed picture and request the incoming one without later work.
+    try {
+      $state = $this->window->selectResources($resources, $now, $this->shareAt($seconds), $activateWhenReady);
+      $retry = $state === AssetHoldPreparationState::REFUSED && $this->window->isPendingOverBudget($resources)
+        && $this->releaseFutureWork($seconds);
+    } catch (AssetHoldLimitException $failure) {
+      // Local admission can fail before there is a request for the renderer to refuse.
+      if (!$this->releaseFutureWork($seconds)) { throw $failure; }
+      $retry = true;
+    }
+    if ($retry) {
+      // Retry once with the displayed picture intact and a fresh list of shared requests.
       $this->window->clearPending();
       $state = $this->window->selectResources($resources, $now, $this->shareAt($seconds), $activateWhenReady);
     }

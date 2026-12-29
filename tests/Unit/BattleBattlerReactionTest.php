@@ -64,3 +64,27 @@ it('rejects overlapping windows and unsupported reaction roles', function (strin
   expect(fn() => (new EffectTimelineValidator(''))->compile('invalid', $data, forBattle: true))
     ->toThrow(InvalidArgumentException::class);
 })->with([['knockout', 8], ['damage', 5]]);
+
+it('follows reaction tracks added, replaced and removed during inspection without advancing the command', function () {
+  $effect = (new EffectTimelineValidator(''))->compile('reaction', battleReactionData(), forBattle: true);
+  $plan = new BattleCommandTimeline(new BattleTurnTimings(.1, .1, .1, .1, .1, .1, .1), target: $effect);
+  $segments = $plan->timeline->playbackSegments;
+  $plan->timeline->playbackSegments = [];
+  $actor = new Character('Caster', 1, new Stats(currentHp: 100, totalHp: 100));
+  $target = new Character('Target', 1, new Stats(currentHp: 100, totalHp: 100));
+  $fail = static fn() => throw new LogicException('Inspection must not dispatch a cue.');
+  $live = new BattleCommandPlayback($plan, $actor, [$target], BattlePoseRole::ATTACK, $fail, $fail);
+  $sample = $live->createPresentationSample($plan->getCommandFrameForAuthoredFrame('target', 4));
+  expect($sample->getAuthoredReaction($target, false))->toBeNull();
+  $plan->timeline->playbackSegments = $segments;
+  expect($sample->getAuthoredReaction($target, false)['role'] ?? null)->toBe(BattlePoseRole::DAMAGE);
+  foreach ($plan->timeline->playbackSegments as $i => $segment) {
+    if ($segment['layer'] === 'battler-reaction') {
+      $plan->timeline->playbackSegments[$i]['drawCommands'][0]['payload']['role'] = 'heal';
+    }
+  }
+  expect($sample->getAuthoredReaction($target, false)['role'] ?? null)->toBe(BattlePoseRole::HEAL);
+  $plan->timeline->playbackSegments = [];
+  expect($sample->getAuthoredReaction($target, false))->toBeNull()
+    ->and($live->session->currentFrame)->toBe(0);
+});

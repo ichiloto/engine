@@ -13,6 +13,7 @@ use Ichiloto\Engine\Animations\Timelines\CompiledEffectTimeline;
 use Ichiloto\Engine\Animations\Timelines\EffectMotionScope;
 use Ichiloto\Engine\Animations\Timelines\EffectPresentation;
 use Ichiloto\Engine\Animations\Timelines\EffectSegmentIndex;
+use Ichiloto\Engine\Animations\Timelines\EffectTrackType;
 use Ichiloto\Engine\Animations\Timelines\EffectAnchorLifetime;
 use Ichiloto\Engine\Animations\Timelines\EffectFlightRoute;
 use Ichiloto\Engine\Animations\Timelines\EffectImpactTimingMode;
@@ -606,6 +607,11 @@ final readonly class BattleCommandTimeline
     return self::getPrefixedTrackId($lane, $trackId);
   }
 
+  private static function getDrawingTrackId(string $lane, array $command): string
+  {
+    return self::getPrefixedTrackId($lane, $command['trackId'] ?? 'track');
+  }
+
   private static function getPrefixedTrackId(string $lane, string $trackId): string
   {
     return $lane . '-' . $trackId;
@@ -662,7 +668,7 @@ final readonly class BattleCommandTimeline
     return $this->cinematicStages !== [];
   }
 
-  /** Visible transitions as half-open command tick intervals, in playback order.
+  /** Visible transitions and drawings as half-open command tick intervals, in playback order.
    * @return array<int, int> First tick => exclusive end tick.
    */
   public function getCinematicTransitionExposures(bool $reducedMotion): array
@@ -670,7 +676,8 @@ final readonly class BattleCommandTimeline
     $exposures = [];
     foreach ($this->cinematicStages as $lane => $stage) {
       $restore = $stage->data['restoreFrame'];
-      foreach ([$stage->data['startFrame'], $restore - 1, $restore] as $sample) {
+      $drawings = $this->getCinematicDrawingBoundaries($lane, $stage, $reducedMotion);
+      foreach ([$stage->data['startFrame'], $restore - 1, $restore, ...$drawings] as $sample) {
         $this->recordExposure($exposures, $lane, $sample);
       }
     }
@@ -692,6 +699,44 @@ final readonly class BattleCommandTimeline
     }
     ksort($exposures);
     return $exposures;
+  }
+
+  /** Protect each visible key once, including the final sample of tracks that finish in the arena.
+   * @return list<int>
+   */
+  private function getCinematicDrawingBoundaries(string $lane, CinematicStage $stage, bool $reducedMotion): array
+  {
+    $index = $this->cinematicSegments[$lane];
+    $first = $stage->data['startFrame'];
+    $restore = $stage->data['restoreFrame'];
+    $keys = $last = [];
+    $record = static function (array $segment, int $start, int $end) use (&$keys, &$last, $first, $restore, $reducedMotion, $lane): void {
+      if ($end < $first || $segment['layer'] !== 'image' || !EffectPresentation::GRAPHICAL->acceptsSegment($segment)
+        || EffectMotionScope::filterSegments([$segment], $reducedMotion) === []) { return; }
+      foreach ($segment['drawCommands'] as $draw) {
+        if (!($draw['visible'] ?? true)) { continue; }
+        $keys[max($start, $first)] = true;
+        if ($end >= $restore) {
+          $id = self::getDrawingTrackId($lane, $draw);
+          $last[$id] = max($last[$id] ?? $end, $end);
+        }
+      }
+    };
+    if ($reducedMotion) {
+      // Only the selected holds are visible. A rest pose has no key changes.
+      foreach ($this->reducedSamples[$lane] ?? [] as $hold) {
+        if ($hold['sourceFrame'] === null) { continue; }
+        foreach ($index->getActiveSegmentsAt($hold['sourceFrame']) as $segment) {
+          $record($segment, $hold['frame'], $hold['frame'] + $hold['duration'] - 1);
+        }
+      }
+    } else {
+      foreach ($index->getLayerSegments(EffectTrackType::IMAGE) as $segment) {
+        $record($segment, $segment['startFrame'], $segment['endFrame']);
+      }
+    }
+    foreach ($last as $end) { $keys[$end] = true; }
+    return array_keys($keys);
   }
 
   /** @param array<int, int> $exposures */
@@ -799,7 +844,7 @@ final readonly class BattleCommandTimeline
     float $scale = EffectScale::DEFAULT): array
   {
     foreach ($segment['drawCommands'] as &$command) {
-      $command['trackId'] = self::getPrefixedTrackId($phase, $command['trackId'] ?? 'track');
+      $command['trackId'] = self::getDrawingTrackId($phase, $command);
       if (!in_array($segment['layer'], ['field-motion', 'field-color'], true)) {
         $command['payload']['anchor'] ??= $effect instanceof SummonCompiledCutscene && $segment['layer'] !== 'image'
           ? 'legacy-screen' : ($phase === 'source' ? 'caster' : 'target');

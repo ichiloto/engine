@@ -115,11 +115,22 @@ class EffectPlaybackSession
   /** @return array<int, array<string, mixed>> */
   public function getActiveSegments(?int $frame = null): array
   {
+    return $this->getSegmentIndex()->getActiveSegmentsAt($frame ?? $this->currentFrame);
+  }
+
+  /** @return list<array> All drawings of this type, before motion and visibility selection. */
+  public function getLayerSegments(EffectTrackType $type): array
+  {
+    return $this->getSegmentIndex()->getLayerSegments($type);
+  }
+
+  private function getSegmentIndex(): EffectSegmentIndex
+  {
     // Tooling can replace the compiled drawings during inspection.
     if ($this->segmentIndex->segments !== $this->timeline->playbackSegments) {
       $this->segmentIndex = new EffectSegmentIndex($this->timeline->playbackSegments);
     }
-    return $this->segmentIndex->getActiveSegmentsAt($frame ?? $this->currentFrame);
+    return $this->segmentIndex;
   }
 
   /**

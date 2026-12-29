@@ -20,7 +20,11 @@ final class AssetHoldValidation
 
   public static function reject(AssetHoldRejection $reason, string $message): never
   {
-    throw new InvalidArgumentException('asset_hold ' . $reason->value . ': ' . $message);
+    $detail = 'asset_hold ' . $reason->value . ': ' . $message;
+    if ($reason === AssetHoldRejection::LEASE_LIMIT || $reason === AssetHoldRejection::TRANSACTION_LIMIT) {
+      throw new AssetHoldLimitException($detail);
+    }
+    throw new InvalidArgumentException($detail);
   }
 
   /** @param list<string> $required @param list<string> $optional */

@@ -74,6 +74,8 @@ use Throwable;
 use Ichiloto\Engine\Rendering\Assets\AssetHoldPreparation;
 use Ichiloto\Engine\Rendering\Assets\AssetHoldPrefetch;
 use Ichiloto\Engine\Rendering\Presentation\SceneFrameReadinessInterface;
+use Ichiloto\Engine\Rendering\Presentation\FrameSubmission;
+use Ichiloto\Engine\Rendering\Presentation\SceneFrameSubmissionInterface;
 use Ichiloto\Engine\Rendering\Transport\Exceptions\RendererTransportException;
 use Ichiloto\Engine\Scenes\Game\GameScene;
 use Ichiloto\Engine\Util\Config\ConfigStore;
@@ -85,7 +87,7 @@ use Ichiloto\Engine\Util\Config\ProjectConfig;
  * @package Ichiloto\Engine\Scenes\Battle
  */
 class BattleScene extends AbstractScene implements CanvasProviderInterface, PlayActivitySourceInterface, EventPresentationHostInterface,
-  StorybookReadingCapacityProviderInterface, SceneFrameReadinessInterface
+  StorybookReadingCapacityProviderInterface, SceneFrameReadinessInterface, SceneFrameSubmissionInterface
 {
   /** Runs the troop's event pages; null when the troop has none. */
   public private(set) ?BattleEventRunner $battleEvents = null;
@@ -411,6 +413,12 @@ class BattleScene extends AbstractScene implements CanvasProviderInterface, Play
     if ($this->state instanceof BattlePauseState) { return $this->state->canPresentFrame(); }
     if (!$this->pollBattleResourcePreparation()) { return false; }
     return $this->canPresentResultsFrame() && (!isset($this->ui) || $this->ui->canPresentCommandFrame());
+  }
+
+  public function requestFrameSubmission(): ?FrameSubmission
+  {
+    if (!$this->state instanceof BattleRunState || !isset($this->ui->fieldWindow)) { return null; }
+    return $this->ui->fieldWindow->getCommandPlayback()?->requestArenaSubmission();
   }
 
   private function releaseBattleResources(): void

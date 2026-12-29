@@ -4,7 +4,7 @@ use Ichiloto\Engine\Animations\Timelines\{CompiledEffectTimeline, EffectPresenta
 use Ichiloto\Engine\Battle\BattleTurnTimings;
 use Ichiloto\Engine\Battle\Presentation\{BattleCommandPlayback, BattleCommandResourceStream, BattleCommandTimeline, BattlePoseRole};
 use Ichiloto\Engine\Entities\{Character, Stats};
-use Ichiloto\Engine\Rendering\Assets\{AssetHoldLeases, AssetHoldPrefetch, AssetHoldPreparationState, AssetHoldResource, AssetHoldScope};
+use Ichiloto\Engine\Rendering\Assets\{AssetHoldLeases, AssetHoldPrefetch, AssetHoldPreparationState, AssetHoldResource, AssetHoldScope, AssetHoldValidation};
 use Ichiloto\Engine\Rendering\Transport\Exceptions\RendererTransportException;
 
 require_once __DIR__ . '/../Support/Rendering/GraphicalSpriteFixtures.php';
@@ -493,3 +493,106 @@ it('streams overlapping command and result samples in order until the consumer h
       ->and(fn() => $playback->getResourceSampleTimes(INF))->toThrow(InvalidArgumentException::class);
   } finally { $stream->release(); $scene->release(); }
 });
+
+it('gives the next film exposure the final lease held by a later zoom', function (bool $prefetch) {
+  [$stream, $playback, $leases, $scene, $result] = createCommandStreamFixture(zoom: true, lastFrame: 5);
+  $pressure = null;
+  try {
+    replyAssetWindow($leases, $stream->getPendingRequests());
+    $stream->prepareInitialAt(0);
+    $playback->begin();
+    $playback->update($stream->approveElapsedSeconds(1 / 120, 1));
+    $stream->afterAdvanceAt(1);
+    $zoom = array_find($leases->getDesiredRequests(), fn($r) => $r->resource->asset === 'scaled/sky.png');
+    expect($zoom)->not->toBeNull();
+    replyAssetWindow($leases, $stream->getPendingRequests());
+    $playback->update($stream->approveElapsedSeconds(1, 2));
+    replyAssetWindow($leases, $stream->getPendingRequests());
+    $playback->update($stream->approveElapsedSeconds(1, 2.5));
+    expect($stream->getPendingRequests())->toBeEmpty();
+    $current = $stream->getCurrentRequests();
+    $pressure = new AssetHoldScope($leases, array_fill(0,
+      AssetHoldValidation::MAX_LEASES - count($leases->getDesiredRequests()),
+      new AssetHoldResource('synthetic/unrelated.png')));
+    if ($prefetch) {
+      $stream->afterAdvanceAt(3);
+      expect($stream->getPendingRequests())->toBeEmpty();
+    }
+    $playback->update($stream->approveElapsedSeconds(1, 4));
+    $incoming = array_find($stream->getPendingRequests(), fn($r) => $r->resource->asset === 'film.png');
+    expect($leases->getDesiredRequests())->not->toContain($zoom)
+      ->and($stream->getCurrentRequests())->toBe($current)
+      ->and($incoming?->resource->sourceRect->x)->toBe(8 + array_find($current, fn($r) => $r->resource->asset === 'film.png')->resource->sourceRect->x)
+      ->and($result['count'])->toBe(0);
+    $pressure->release();
+    for ($tick = 5; $tick < 30 && !$playback->isCompleted; $tick++) {
+      if ($stream->getPendingRequests() !== []) { replyAssetWindow($leases, $stream->getPendingRequests()); }
+      $playback->update($stream->approveElapsedSeconds(1, $tick));
+      $stream->afterAdvanceAt($tick);
+    }
+    expect($playback->isCompleted)->toBeTrue()->and($result['count'])->toBe(1);
+  } finally {
+    $pressure?->release();
+    $stream->release();
+    $scene->release();
+    expect($leases->getDesiredRequests())->toBeEmpty();
+  }
+})->with(['direct demand' => false, 'prefetch before demand' => true]);
+
+it('keeps the displayed film and reports hard saturation without expendable work', function () {
+  [$stream, $playback, $leases, $scene, $result] = createCommandStreamFixture();
+  $pressure = null;
+  try {
+    replyAssetWindow($leases, $stream->getPendingRequests());
+    $stream->prepareInitialAt(0);
+    $playback->begin();
+    $current = $stream->getCurrentRequests();
+    $pressure = new AssetHoldScope($leases, array_fill(0,
+      AssetHoldValidation::MAX_LEASES - count($leases->getDesiredRequests()), new AssetHoldResource('synthetic/other.png')));
+    $stream->afterAdvanceAt(1);
+    expect(fn() => $stream->approveElapsedSeconds(1, 2))->toThrow(InvalidArgumentException::class, 'asset_hold lease_limit')
+      ->and($stream->getCurrentRequests())->toBe($current)
+      ->and($stream->getPendingRequests())->toBeEmpty()
+      ->and($result['count'])->toBe(0);
+  } finally {
+    $pressure?->release();
+    $stream->release();
+    $scene->release();
+    expect($leases->getDesiredRequests())->toBeEmpty();
+  }
+});
+
+it('makes room before the first required attempt when a speculative drawing was refused for capacity', function (string $observed) {
+  [$stream, $playback, $leases, $scene, $result] = createCommandStreamFixture(zoom: true);
+  try {
+    replyAssetWindow($leases, $stream->getPendingRequests());
+    $stream->prepareInitialAt(0);
+    $playback->begin();
+    $playback->update($stream->approveElapsedSeconds(1 / 120, 1));
+    $stream->afterAdvanceAt(1);
+    $current = $stream->getCurrentRequests();
+    $sky = array_find($leases->getDesiredRequests(), fn($r) => $r->resource->asset === 'scaled/sky.png');
+    $incoming = array_find($stream->getPendingRequests(), fn($r) => $r->resource->asset === 'film.png');
+    expect($sky)->not->toBeNull()->and($incoming)->not->toBeNull();
+    replyAssetWindow($leases, [$sky]);
+    replyAssetWindow($leases, [$incoming], 'refused');
+    if ($observed === 'repaint') { expect($stream->canPresentAt(2))->toBeTrue(); }
+    if ($observed === 'lookahead') {
+      $stream->afterAdvanceAt(2);
+      expect(array_any($leases->getDesiredRequests(), fn($r) => $r->resource->asset === 'scaled/actor.png'))->toBeFalse();
+    }
+    $playback->update($stream->approveElapsedSeconds(1, 3));
+    $retry = array_find($stream->getPendingRequests(), fn($r) => $r->resource == $incoming->resource);
+    expect($retry)->not->toBeNull()->and($retry->id)->not->toBe($incoming->id)
+      ->and($leases->getDesiredRequests())->not->toContain($sky)
+      ->and($stream->canAdvanceAt(4))->toBeFalse()
+      ->and($stream->getCurrentRequests())->toBe($current)
+      ->and($result['count'])->toBe(0);
+    replyAssetWindow($leases, [$retry]);
+    $playback->update($stream->approveElapsedSeconds(1, 5));
+    $stream->afterAdvanceAt(5);
+    expect($stream->getCurrentRequests())->toContain($retry)
+      ->and(array_any($leases->getDesiredRequests(), fn($r) => $r->resource == $sky->resource))->toBeTrue();
+  } finally { $stream->release(); $scene->release(); }
+  expect($leases->getDesiredRequests())->toBeEmpty();
+})->with(['lookahead', 'repaint', 'demand']);

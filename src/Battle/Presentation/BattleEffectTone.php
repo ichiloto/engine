@@ -12,6 +12,9 @@ final class BattleEffectTone
   /** @return array<int, float> Stable instance identity to brightness multiplier. */
   public static function getMultipliers(BattleEffectPlayback $playback, bool $reducedMotion): array
   {
+    // Only skip composition when no track can contribute. Otherwise visual clears,
+    // hit staggering and motion selection must run before tone is sampled.
+    if ($playback instanceof BattleCommandPlayback && !$playback->canApplyTone($reducedMotion)) { return []; }
     $multipliers = [];
     foreach ($playback->getActiveSegments($reducedMotion) as $segment) {
       if ($segment['layer'] !== 'tone') { continue; }

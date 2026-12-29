@@ -260,7 +260,11 @@ them to `RendererPresentation::acknowledge()`; keys remain in the input queue.
 
 Uploads target 32 KiB chunks and remain within the 4 MiB line limit. Intermediate
 packets use `present: false`; only the final `present: true` publishes the complete
-candidate. The receiver checks its text-layer and label limits on every staged
+candidate. If an update only adds or removes asset holds, every packet uses
+`present: false`. The renderer commits those requests on arrival and keeps the
+current picture on screen. The final acknowledgement completes the update.
+A reset always presents its final packet, even when it contains only holds.
+The receiver checks its text-layer and label limits on every staged
 packet, so a transaction sends its removals before its additions: no staged packet
 holds both the old screen's layers and the new one's, which together could exceed
 a limit neither screen does. Native validation failures keep the prior visible state and request

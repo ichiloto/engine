@@ -16,6 +16,7 @@ use Ichiloto\Engine\IO\InputSources\RendererInputSource;
 use Ichiloto\Engine\Rendering\Presentation\Canvas\CanvasOverlayProviderInterface;
 use Ichiloto\Engine\Rendering\Presentation\SceneFrameComposer;
 use Ichiloto\Engine\Rendering\Presentation\SceneFrameReadinessInterface;
+use Ichiloto\Engine\Rendering\Presentation\SceneFrameSubmissionInterface;
 use Ichiloto\Engine\Rendering\Presentation\PresentationWorld;
 use Ichiloto\Engine\Rendering\Presentation\RendererPresentation;
 use Ichiloto\Engine\Rendering\Presentation\RetainedFrame;
@@ -301,7 +302,9 @@ final class RendererRuntime implements \Ichiloto\Engine\Rendering\Text\TextPrepa
         $this->handoffFrame = $frame;
         $changed = $this->presentHandoffFrame($notifications, $scene);
       } else {
-        $changed = $this->presentation->presentFrame($frame, $composition->screenOverlay, $this->getBattleFrameTrace($scene));
+        $submission = $scene instanceof SceneFrameSubmissionInterface ? $scene->requestFrameSubmission() : null;
+        $changed = $this->presentation->presentFrame($frame, $composition->screenOverlay,
+          $this->getBattleFrameTrace($scene), $submission);
       }
       $this->sceneFrame = $frame;
       if ($this->sceneFrameSource?->get() !== $scene) {

@@ -81,14 +81,16 @@ final class RendererPresentation
   }
 
   /** @param array<string, scalar|null> $trace Local diagnostic context. */
-  public function presentFrame(RetainedFrame $frame, ?PresentationCanvas $screenOverlay = null, array $trace = []): bool
+  public function presentFrame(RetainedFrame $frame, ?PresentationCanvas $screenOverlay = null, array $trace = [],
+    ?FrameSubmission $submission = null): bool
   {
     return PresentationSession::runForSession($this->client->supports(...), fn() =>
-      $this->presentPreparedFrame($frame, $screenOverlay, $trace));
+      $this->presentPreparedFrame($frame, $screenOverlay, $trace, $submission));
   }
 
   /** @param array<string, scalar|null> $trace */
-  private function presentPreparedFrame(RetainedFrame $frame, ?PresentationCanvas $screenOverlay, array $trace): bool
+  private function presentPreparedFrame(RetainedFrame $frame, ?PresentationCanvas $screenOverlay, array $trace,
+    ?FrameSubmission $submission): bool
   {
     $this->retained->assertOwnsFrame($frame);
     $this->validateCameraMotion($frame->viewport);
@@ -108,7 +110,7 @@ final class RendererPresentation
     $this->validateCanvasFrame([...($canvas === null ? [] : [$canvas]),
       ...array_map(static fn($group) => $group->canvas, $frame->worldCanvases)]);
     $this->assetHolds->borrowRequests($this->visibleAssetOwner, $frame->getReferencedAssetHolds());
-    return $this->retained->presentFrame($frame, $screenOverlay, $this->getSessionAssetHolds(), $trace);
+    return $this->retained->presentFrame($frame, $screenOverlay, $this->getSessionAssetHolds(), $trace, $submission);
   }
 
   /**

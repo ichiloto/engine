@@ -2,6 +2,11 @@
 
 declare(strict_types=1);
 
+use Ichiloto\Engine\Rendering\Assets\AssetHoldCanvas;
+use Ichiloto\Engine\Rendering\Presentation\Canvas\CanvasGroup;
+use Ichiloto\Engine\Rendering\Presentation\Canvas\CanvasGroupScale;
+use Ichiloto\Engine\Rendering\Presentation\PresentationSpritePivot;
+use Ichiloto\Engine\Rendering\Presentation\RetainedFrame;
 use Ichiloto\Engine\Rendering\Assets\AssetHoldRequest;
 use Ichiloto\Engine\Rendering\Assets\AssetHoldResource;
 use Ichiloto\Engine\Rendering\Presentation\Canvas\CanvasImage;
@@ -226,4 +231,98 @@ it('sends earlier image work first when a long-lived owner adds more work in the
   expect($presentation->presentAssetHolds())->toBeTrue();
   expect(array_column(end($this->transport->sent)->payload['operations'], 'id'))
     ->toBe([$this->request->id, $next->id, $later->id]);
+});
+
+it('prepares and releases images without presenting the unchanged drawing or leaving a timeout', function () {
+  $time = 0.;
+  $sender = makeRetainedTestPresentation($this->client, clock: function () use (&$time) { return $time; });
+  $sender->presentCanvas($this->canvas);
+  $this->transport->acknowledgeLatestFrame($sender);
+  foreach ([[$this->request], []] as $requests) {
+    expect($sender->presentAssetHolds($requests))->toBeTrue();
+    $packet = end($this->transport->sent)->payload;
+    expect($packet['reset'])->toBeFalse()->and($packet['present'])->toBeFalse();
+    $sender->acknowledge($packet['generation'], false);
+    $time += 10;
+    expect($sender->isAwaitingGeneration($packet['generation']))->toBeFalse()
+      ->and($sender->presentAssetHolds($requests))->toBeFalse();
+  }
+  $sender->presentCanvas(new PresentationCanvas(80, 60), assetHolds: [$this->request]);
+  $change = end($this->transport->sent)->payload;
+  expect($change['present'])->toBeTrue()->and($change['reset'])->toBeFalse()
+    ->and($change['baseGeneration'])->toBe($packet['generation'])
+    ->and(array_column($change['operations'], 'kind'))->toContain('canvas_image', 'asset_hold');
+});
+
+it('keeps a missing display acknowledgement recoverable across a completed preload', function () {
+  $time = 0.;
+  $sender = makeRetainedTestPresentation($this->client, clock: function () use (&$time) { return $time; });
+  $sender->presentCanvas($this->canvas);
+  $sender->presentAssetHolds([$this->request]);
+  $packet = end($this->transport->sent)->payload;
+  expect($packet['present'])->toBeFalse();
+  $sender->acknowledge($packet['generation'], false);
+  $time += 10;
+  expect($sender->presentAssetHolds([$this->request]))->toBeTrue();
+  $recovery = end($this->transport->sent)->payload;
+  expect($recovery['reset'])->toBeTrue()->and($recovery['present'])->toBeTrue()
+    ->and(array_column($recovery['operations'], 'kind'))->toContain('canvas_image', 'asset_hold');
+});
+
+it('completes a split preload on its final staging acknowledgement and detects a lost ending', function (bool $complete) {
+  $time = 0.;
+  $sender = makeRetainedTestPresentation($this->client, clock: function () use (&$time) { return $time; });
+  $sender->presentCanvas($this->canvas);
+  $this->transport->acknowledgeLatestFrame($sender);
+  $this->transport->sent = [];
+  $requests = [];
+  for ($i = 0; $i < 12; ++$i) {
+    $requests[] = new AssetHoldRequest("item-$i", $i + 1, new AssetHoldResource(str_repeat('a', 3000) . "$i.png"));
+  }
+  $sender->presentAssetHolds($requests);
+  $packets = array_map(static fn($message) => $message->payload, $this->transport->sent);
+  expect(count($packets))->toBeGreaterThan(1)->and(array_unique(array_column($packets, 'present')))->toBe([false]);
+  $final = array_pop($packets);
+  $sender->acknowledge(($complete ? $final : end($packets))['generation'], false);
+  $time += 10;
+  expect($sender->presentAssetHolds($requests))->toBe(!$complete);
+  if (!$complete) {
+    expect(end($this->transport->sent)->payload['present'])->toBeTrue();
+  }
+})->with([true, false]);
+
+it('releases a retired zoom copy when the next screen uses the same artwork at its normal size', function () {
+  $presentation = new RendererPresentation($this->client, new RendererGridConfig());
+  $canvas = $this->canvas;
+  $context = AssetHoldCanvas::fromCanvas($canvas);
+  $image = $canvas->images[0];
+  $zoom = new CanvasImage('zoom', $image->asset, new CanvasRectangle(0, 0, 84, 63));
+  [$normal, $larger] = $this->client->assetHolds->replaceResources($this->owner, [
+    'normal' => AssetHoldResource::fromCanvasImage($image, $context),
+    'zoom' => AssetHoldResource::fromCanvasImage($zoom, $context),
+  ]);
+  $presentation->presentCanvas($canvas);
+  expect($this->client->assetHolds->getDesiredRequests())->toContain($normal, $larger);
+  $this->client->assetHolds->releaseOwner($this->owner);
+  expect($this->client->assetHolds->getDesiredRequests())->toBe([$normal]);
+});
+
+it('tracks every instance of a nested drawing when borrowing display sizes', function () {
+  $child = $this->canvas;
+  $asset = $child->images[0]->asset;
+  $scaled = new CanvasGroupScale(1.04, new PresentationSpritePivot());
+  $nested = new PresentationCanvas(100, 80, groups: [new CanvasGroup('child', 0, 0, $child)]);
+  $canvas = new PresentationCanvas(200, 160, groups: [
+    new CanvasGroup('plain', 0, 0, $nested),
+    new CanvasGroup('magnified', 0, 0, $nested, scale: $scaled),
+  ]);
+  $context = AssetHoldCanvas::fromCanvas($canvas);
+  $larger = new CanvasImage('large', $asset, new CanvasRectangle(0, 0, 84, 63));
+  $normal = new AssetHoldRequest('normal', 1, AssetHoldResource::fromCanvasImage($child->images[0], $context));
+  $zoom = new AssetHoldRequest('zoom', 2, AssetHoldResource::fromCanvasImage($larger, $context));
+  $capture = static fn(PresentationCanvas $root) => new RetainedFrame(new stdClass(), [], [], null, null, $root, false,
+    assetHolds: [$normal, $zoom]);
+  expect($capture($canvas)->getReferencedAssetHolds())->toBe([$normal, $zoom])
+    ->and($capture(new PresentationCanvas(200, 160, groups: [$canvas->groups[0]]))->getReferencedAssetHolds())->toBe([$normal])
+    ->and($capture(new PresentationCanvas(200, 160, [$larger], groups: [$canvas->groups[0]]))->getReferencedAssetHolds())->toBe([$normal, $zoom]);
 });

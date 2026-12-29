@@ -146,7 +146,7 @@ final class RetainedPresentation
      * @param array<string, scalar|null> $trace Diagnostic context for the frame being composed.
      */
     public function presentFrame(RetainedFrame $frame, ?PresentationCanvas $screenOverlay = null, ?array $assetHolds = null,
-        array $trace = []): bool
+        array $trace = [], ?FrameSubmission $submission = null): bool
     {
         $this->assertOwnsFrame($frame);
         $assetHolds ??= $frame->assetHolds;
@@ -186,7 +186,7 @@ final class RetainedPresentation
         $this->updateCanvas($canvas, $frame->canvasIsOverlay);
         $this->setViewport($frame->viewport);
         $this->frameTrace = $trace;
-        return $this->flush();
+        return $this->flush(submission: $submission);
     }
 
     public function acknowledge(int $generation, bool $presented): void
@@ -204,6 +204,10 @@ final class RetainedPresentation
                 $this->presentedWorld = $world;
                 unset($this->queuedWorlds[$final]);
             }
+        } elseif ($this->queuedWorlds === [] && in_array($generation, $this->framesInFlight, true)) {
+            // A completed lease update can be the last packet for an idle
+            // scene. Partial uploads and missing displays still need recovery.
+            $this->acknowledgedGeneration = $generation;
         }
         $this->framesInFlight = array_values(array_filter($this->framesInFlight,
             fn(int $final): bool => $final > $this->progressGeneration));
@@ -554,15 +558,10 @@ final class RetainedPresentation
     private function getUploadTrace(): array
     {
         if (!LatencyTrace::enabled()) { return []; }
-        // Lease changes can replace a pending frame without changing its drawing.
-        if (!$this->reset && !$this->viewportChanged && array_all($this->operations,
-            static fn($op): bool => is_array($op) && ($op['kind'] ?? null) === 'asset_hold')) {
-            return $this->delivered?->trace ?? [];
-        }
         return $this->frameTrace === [] ? [] : [...$this->frameTrace, 'drawing_frame' => $this->frame + 1];
     }
 
-    private function flush(bool $continueUpload = false, ?int $deadline = null): bool
+    private function flush(bool $continueUpload = false, ?int $deadline = null, ?FrameSubmission $submission = null): bool
     {
         $this->observeWriteProgress();
         if ($this->pendingSince !== null && $this->getTime() - $this->pendingSince >= self::ACK_TIMEOUT_SECONDS) {
@@ -577,7 +576,11 @@ final class RetainedPresentation
             $this->reconcile = null;
         }
         if ($this->upload === null && !$this->reset && $this->reconcile === null && $this->operations === []
-            && !$this->viewportChanged) { return false; }
+            && !$this->viewportChanged) {
+            // An identical composition is already queued.
+            $submission?->markQueued();
+            return false;
+        }
         if ($this->upload === null && !$this->reset && $this->isHoldingFrames()) {
             // Keep desired state only; the next frame reconciles against what the renderer will show.
             $this->reconcile ??= $this->delivered ?? throw new LogicException('Frames in flight require their delivered baseline.');
@@ -600,7 +603,8 @@ final class RetainedPresentation
             if ($this->upload === null) {
                 if ($this->frame === PHP_INT_MAX) { throw new OverflowException('Retained presentation sequence exhausted.'); }
                 $this->upload = new RetainedUpload($this->operations, $this->frame + 1, $this->reset,
-                    $this->reset || $this->viewportChanged, $this->viewport, $this->values, $this->textRows, $this->world, $this->getUploadTrace());
+                    $this->reset || $this->viewportChanged, $this->viewport, $this->values, $this->textRows, $this->world,
+                    $this->getUploadTrace(), $this->delivered?->trace ?? [], $submission);
                 $this->reset = false;
                 $this->coalesced = false;
             }
@@ -638,8 +642,12 @@ final class RetainedPresentation
                 $this->pendingWriteBytes = $this->client->getPendingWriteBytes();
                 if ($this->upload->advance()) {
                     $this->framesInFlight[] = $this->generation;
-                    $this->queuedWorlds[$this->generation] = $this->upload->world;
+                    if ($this->upload->requiresPresentation) {
+                        $this->queuedWorlds[$this->generation] = $this->upload->world;
+                    }
                     $this->delivered = $this->upload;
+                    // Later changes can already be waiting. They belong to the next upload.
+                    $this->delivered->submission?->markQueued();
                     if ($this->coalesced) { $this->reconcile = $this->upload; }
                     $trace = $this->upload->trace;
                     $this->upload = null;

@@ -241,8 +241,7 @@ final class GraphicalBattlePresentation
       self::addAssetResource($resources, self::describeArenaResource($this->arena, $this->layout));
       // Surface width depends on the current submerged silhouette. Keep these small cells at master resolution.
       foreach ($this->layout->contactEffects->getDeclaredPoses() as $pose) {
-        foreach ($pose->getDeclaredSourceCells() as $cell) {
-          $art = $pose->getArtworkForCell($this->assetRoot, $cell);
+        foreach ($pose->getArtworkForCells($this->assetRoot, $pose->getDeclaredSourceCells()) as $art) {
           self::addAssetResource($resources, new AssetHoldResource($pose->asset, $art?->sourceRect));
         }
       }
@@ -410,8 +409,7 @@ final class GraphicalBattlePresentation
   private function addPoseResources(array &$resources, BattlerPose $pose, array $cells, BattlerSlot $slot,
     ?float $basePixelScale, array $participant, AssetHoldCanvas $canvas, bool $mirror = false): void
   {
-    foreach ($cells as $cell) {
-      $posed = $pose->getArtworkForCell($this->assetRoot, $cell);
+    foreach ($pose->getArtworkForCells($this->assetRoot, $cells) as $posed) {
       if ($posed === null) {
         self::addAssetResource($resources, new AssetHoldResource($pose->asset));
         return;
@@ -534,8 +532,7 @@ final class GraphicalBattlePresentation
             ...$pose->entryFrames, ...$pose->exitFrames,
             ...($pose->guardFrame === null ? [] : [$pose->guardFrame]),
           ]);
-          foreach ($cells as $cell) {
-            $art = $pose->getArtworkForCell($this->assetRoot, $cell);
+          foreach ($pose->getArtworkForCells($this->assetRoot, $cells) as $art) {
             if ($art !== null) { self::addAssetResource($resources, new AssetHoldResource($art->asset, $art->sourceRect, $resource->base,
               $resource->drawSize, $resource->canvas)); }
           }
@@ -696,9 +693,8 @@ final class GraphicalBattlePresentation
   {
     if ($pose === null || count($pose->frames) === 1) { return [$image]; }
     $images = [];
-    foreach (array_unique($pose->frames, SORT_NUMERIC) as $cell) {
-      $art = $pose->getArtworkForCell($this->assetRoot, $cell)
-        ?? throw new RuntimeException('Resting pose artwork is unavailable: ' . $pose->asset);
+    foreach ($pose->getArtworkForCells($this->assetRoot, array_unique($pose->frames, SORT_NUMERIC)) as $art) {
+      if ($art === null) { throw new RuntimeException('Resting pose artwork is unavailable: ' . $pose->asset); }
       $images[] = new CanvasImage($image->id, $art->asset, $image->destination, $image->layer, $art->sourceRect,
         $image->opacity, $image->clipRect, $image->brightness, $image->flipX, $image->flipY,
         $image->rotation, $image->pivot, $image->bottomFade);

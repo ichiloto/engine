@@ -18,6 +18,7 @@ final class AssetHoldWindow
   private array $pendingResources = [];
   private bool $pendingIsPrefetch = false;
   private ?AssetHoldPreparationState $declinedPrefetch = null;
+  public private(set) bool $prefetchOverBudget = false;
   private ?float $lastPoll = null;
   private bool $closed = false;
 
@@ -84,8 +85,16 @@ final class AssetHoldWindow
     }
     if ($this->declinedPrefetch !== null) { return $this->declinedPrefetch; }
     if ($this->pending === null) {
-      $this->pending = new AssetHoldPreparation($this->leases, $resources, $now, null,
-        [...$sharedRequests, ...($this->current?->scope->getRequests() ?? [])]);
+      try {
+        $this->pending = new AssetHoldPreparation($this->leases, $resources, $now, null,
+          [...$sharedRequests, ...($this->current?->scope->getRequests() ?? [])]);
+      } catch (AssetHoldLimitException $failure) {
+        if ($required) { throw $failure; }
+        // Local admission is atomic. Remember the decline until this picture is needed.
+        $this->pendingResources = $resources;
+        $this->prefetchOverBudget = true;
+        return $this->declinedPrefetch = AssetHoldPreparationState::REFUSED;
+      }
       $this->pendingResources = $resources;
       $this->pendingIsPrefetch = !$required;
     }
@@ -108,6 +117,9 @@ final class AssetHoldWindow
     $state = self::readState($pending);
     if ($this->pendingIsPrefetch && $state !== AssetHoldPreparationState::WAITING
       && $state !== AssetHoldPreparationState::READY) {
+      // The owner's budget decision must survive retirement of the refused requests.
+      $this->prefetchOverBudget = $state === AssetHoldPreparationState::REFUSED
+        && $this->isPendingOverBudget($this->pendingResources);
       $pending->release();
       $this->pending = null;
       $this->pendingIsPrefetch = false;
@@ -134,10 +146,11 @@ final class AssetHoldWindow
   /** @return list<AssetHoldRequest> */
   public function getPendingRequests(): array { return $this->pending?->scope->getRequests() ?? []; }
 
-  /** A capacity retry is safe only for the incoming set and only for budget refusals. */
+  /** Match live feedback or a retired speculative refusal to the exact incoming set. */
   public function isPendingOverBudget(array $resources): bool
   {
-    if ($this->pending === null || $this->pendingResources != self::indexResources($resources)) { return false; }
+    if ($this->pendingResources != self::indexResources($resources)) { return false; }
+    if ($this->pending === null) { return $this->prefetchOverBudget; }
     $blocked = false;
     foreach ($this->pending->getStatuses() as $status) {
       if ($status->state !== AssetHoldState::REFUSED) { continue; }
@@ -155,6 +168,7 @@ final class AssetHoldWindow
     $this->pendingResources = [];
     $this->pendingIsPrefetch = false;
     $this->declinedPrefetch = null;
+    $this->prefetchOverBudget = false;
   }
 
   /** Cancellation, completion and shutdown retire both cohorts through the same owner path. */

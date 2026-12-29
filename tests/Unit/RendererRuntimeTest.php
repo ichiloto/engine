@@ -23,6 +23,7 @@ use Ichiloto\Engine\Rendering\Camera;
 use Ichiloto\Engine\Rendering\Presentation\Canvas\CanvasImage;
 use Ichiloto\Engine\Rendering\Presentation\Canvas\CanvasRectangle;
 use Ichiloto\Engine\Rendering\Presentation\Canvas\PresentationCanvas;
+use Ichiloto\Engine\Rendering\Presentation\FrameSubmission;
 use Ichiloto\Engine\Rendering\Presentation\PresentationWorld;
 use Ichiloto\Engine\Rendering\Presentation\RetainedPresentation;
 use Ichiloto\Engine\Rendering\Presentation\SpriteSourceRect;
@@ -1339,4 +1340,103 @@ it('reads a consistent picture from scene readiness through composition and refr
   acknowledgeRuntimePresentation($this->runtime, $this->transport);
   $this->runtime->present($scene);
   expect($widths)->toBe([32, 64]);
+});
+
+it('reports scene submission only after a ready frame has passed through the host', function () {
+  $this->transport->batches[] = [RendererEvent::fromJson(
+    '{"protocol":2,"type":"ready","capabilities":["graphical_canvas"]}')];
+  $this->runtime->start('Frame timing', 12, 4);
+  $scene = $this->getStubBuilder(\Ichiloto\Engine\Scenes\Battle\BattleScene::class)->disableOriginalConstructor()
+    ->onlyMethods(['getPresentationCanvas', 'canPresentSceneFrame', 'requestFrameSubmission'])->getStub();
+  $scene->method('canPresentSceneFrame')->willReturn(false, true);
+  $scene->method('getPresentationCanvas')->willReturn(new PresentationCanvas(320, 180));
+  $submission = new FrameSubmission();
+  $scene->method('requestFrameSubmission')->willReturn($submission);
+  $this->runtime->present($scene);
+  expect($submission->queuedAt)->toBeNull();
+  $this->runtime->present($scene);
+  expect($submission->queuedAt)->not->toBeNull()
+    ->and(end($this->transport->sent)->payload['present'])->toBeTrue();
+});
+
+it('distinguishes a staged scene from a queued scene before display acknowledgement', function () {
+  $this->transport->batches[] = [RendererEvent::fromJson(
+    '{"protocol":2,"type":"ready","capabilities":["graphical_canvas"]}')];
+  $this->runtime->start('Staged frame', 12, 4);
+  $scene = $this->getStubBuilder(\Ichiloto\Engine\Scenes\Battle\BattleScene::class)->disableOriginalConstructor()
+    ->onlyMethods(['getPresentationCanvas', 'canPresentSceneFrame', 'requestFrameSubmission'])->getStub();
+  $scene->method('canPresentSceneFrame')->willReturn(true);
+  $scene->method('getPresentationCanvas')->willReturn(new PresentationCanvas(320, 180));
+  $submission = new FrameSubmission();
+  $scene->method('requestFrameSubmission')->willReturnCallback(static function () use (&$submission): FrameSubmission {
+    return $submission;
+  });
+  $this->transport->acceptWrites = false;
+  $this->runtime->present($scene);
+  expect($submission->queuedAt)->toBeNull();
+  $this->runtime->present($scene);
+  expect($submission->queuedAt)->toBeNull();
+  $this->transport->acceptWrites = true;
+  $this->runtime->present($scene);
+  expect($submission->queuedAt)->not->toBeNull();
+  $submission = new FrameSubmission();
+  expect($this->runtime->present($scene))->toBeFalse()->and($submission->queuedAt)->not->toBeNull();
+});
+
+it('reports a coalesced drawing as pending until the retained frame queue has room', function () {
+  $this->transport->batches[] = [RendererEvent::fromJson(
+    '{"protocol":2,"type":"ready","capabilities":["graphical_canvas"]}')];
+  $this->runtime->start('Busy frame queue', 12, 4);
+  $scene = $this->getStubBuilder(\Ichiloto\Engine\Scenes\Battle\BattleScene::class)->disableOriginalConstructor()
+    ->onlyMethods(['getPresentationCanvas', 'canPresentSceneFrame', 'requestFrameSubmission'])->getStub();
+  $scene->method('canPresentSceneFrame')->willReturn(true);
+  $position = 0;
+  $scene->method('getPresentationCanvas')->willReturnCallback(static function () use (&$position): PresentationCanvas {
+    return new PresentationCanvas(320, 180, [
+      new CanvasImage('moving', 'fixtures/impact.png', new CanvasRectangle($position, 0, 32, 32)),
+    ]);
+  });
+  $submission = new FrameSubmission();
+  $scene->method('requestFrameSubmission')->willReturnCallback(static function () use (&$submission): FrameSubmission {
+    return $submission;
+  });
+  for (; $position < RetainedPresentation::MAX_FRAMES_IN_FLIGHT; $position++) {
+    expect($this->runtime->present($scene))->toBeTrue();
+  }
+  $submission = new FrameSubmission();
+  expect($this->runtime->present($scene))->toBeFalse()->and($submission->queuedAt)->toBeNull();
+  acknowledgeRuntimePresentation($this->runtime, $this->transport);
+  expect($this->runtime->present($scene))->toBeTrue()->and($submission->queuedAt)->not->toBeNull()
+    ->and(array_column(end($this->transport->sent)->payload['operations'], 'id'))->toContain('moving');
+});
+
+it('starts an exposure when its own upload finishes while later changes are pending', function () {
+  $this->transport->batches[] = [RendererEvent::fromJson(
+    '{"protocol":2,"type":"ready","capabilities":["graphical_canvas"]}')];
+  $this->runtime->start('Staged animation', 12, 4);
+  $scene = $this->getStubBuilder(\Ichiloto\Engine\Scenes\Battle\BattleScene::class)->disableOriginalConstructor()
+    ->onlyMethods(['getPresentationCanvas', 'canPresentSceneFrame', 'requestFrameSubmission'])->getStub();
+  $scene->method('canPresentSceneFrame')->willReturn(true);
+  $position = 0;
+  $scene->method('getPresentationCanvas')->willReturnCallback(static function () use (&$position): PresentationCanvas {
+    return new PresentationCanvas(320, 180, [
+      new CanvasImage('moving', 'fixtures/impact.png', new CanvasRectangle($position++, 0, 32, 32)),
+    ]);
+  });
+  $earlier = new FrameSubmission();
+  $impact = new FrameSubmission();
+  $later = new FrameSubmission();
+  $scene->method('requestFrameSubmission')->willReturn($earlier, $impact, $impact, $later);
+  $this->transport->acceptWrites = false;
+  $this->runtime->present($scene);
+  $this->transport->acceptWrites = true;
+  $this->runtime->present($scene);
+  expect($earlier->queuedAt)->not->toBeNull()->and($impact->queuedAt)->toBeNull();
+  acknowledgeRuntimePresentation($this->runtime, $this->transport);
+  $this->transport->acceptWrites = false;
+  $this->runtime->present($scene);
+  expect($impact->queuedAt)->toBeNull();
+  $this->transport->acceptWrites = true;
+  $this->runtime->present($scene);
+  expect($impact->queuedAt)->not->toBeNull()->and($later->queuedAt)->toBeNull();
 });

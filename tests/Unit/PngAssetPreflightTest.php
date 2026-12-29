@@ -256,3 +256,35 @@ it('detects colliding file facts in content revisions outside a frame', function
     ->and($collision['primed'])->toBe(hash('xxh128', $first))
     ->and(PngAssetPreflight::getContentRevision($this->root, 'asset.png'))->toBe(hash('xxh128', $next));
 });
+
+it('refuses a first revision from a different sheet than the inspected dimensions or size', function (int $height, int $bytes) {
+  $path = $this->root . '/asset.png';
+  file_put_contents($path, createPaddedPngBytes(12, 8));
+  $next = createPaddedPngBytes(12, $height, $bytes);
+  PngAssetPreflight::runWithSnapshot(function () use ($path, $next): void {
+    PngAssetPreflight::inspect($this->root, 'asset.png');
+    file_put_contents($path, $next);
+    expect(fn() => PngAssetPreflight::getContentRevision($this->root, 'asset.png'))
+      ->toThrow(RuntimeException::class, 'changed during inspection');
+  });
+  expect(PngAssetPreflight::getContentRevision($this->root, 'asset.png'))->toBe(hash('xxh128', $next));
+})->with(['same length with a new height' => [7, 512], 'shorter' => [8, 400], 'longer' => [8, 650]]);
+
+it('keeps the encoded identity across read boundaries', function (int $length) {
+  $bytes = createPaddedPngBytes(6, 7, $length);
+  file_put_contents($this->root . '/asset.png', $bytes);
+  expect(PngAssetPreflight::getContentRevision($this->root, 'asset.png'))->toBe(hash('xxh128', $bytes));
+})->with([65535, 65536, 65537, 131072]);
+
+it('refuses an oversized replacement before deriving a revision from an earlier size check', function () {
+  $path = $this->root . '/asset.png';
+  writePreflightTestPng($path, 4, 4);
+  PngAssetPreflight::runWithSnapshot(function () use ($path): void {
+    PngAssetPreflight::inspect($this->root, 'asset.png');
+    $stream = fopen($path, 'r+b');
+    try { ftruncate($stream, PngAssetPreflight::MAX_FILE_BYTES + 1); }
+    finally { fclose($stream); }
+    expect(fn() => PngAssetPreflight::getContentRevision($this->root, 'asset.png'))
+      ->toThrow(RuntimeException::class, 'changed during inspection');
+  });
+});

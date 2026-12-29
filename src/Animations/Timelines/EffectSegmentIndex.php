@@ -20,12 +20,15 @@ final class EffectSegmentIndex
   private array $active = [];
   /** @var list<array> */
   private array $ordered;
+  /** @var array<string, list<array>> Authored order, independent of the current frame. */
+  private array $layers = [];
 
   /** @param array<int, array> $segments */
   public function __construct(public readonly array $segments)
   {
     $this->ordered = array_values($segments);
     foreach ($this->ordered as $position => $segment) {
+      if (isset($segment['layer'])) { $this->layers[$segment['layer']][] = $segment; }
       $start = (int)($segment['startFrame'] ?? -1);
       $end = (int)($segment['endFrame'] ?? -1);
       if ($end < $start) { continue; }
@@ -34,6 +37,12 @@ final class EffectSegmentIndex
     }
     $this->boundaries = array_keys($this->changes);
     sort($this->boundaries);
+  }
+
+  /** @return list<array> */
+  public function getLayerSegments(EffectTrackType $type): array
+  {
+    return $this->layers[$type->value] ?? [];
   }
 
   /** @return list<array> Authored order determines equal-depth and clear operations. */

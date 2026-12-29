@@ -1,6 +1,6 @@
 <?php
 
-use Ichiloto\Engine\Rendering\Assets\{AssetHoldFeedback, AssetHoldLeases, AssetHoldPreparation, AssetHoldPreparationState, AssetHoldResource, AssetHoldScope, AssetHoldWindow};
+use Ichiloto\Engine\Rendering\Assets\{AssetHoldFeedback, AssetHoldLeases, AssetHoldPreparation, AssetHoldPreparationState, AssetHoldResource, AssetHoldScope, AssetHoldValidation, AssetHoldWindow};
 
 require_once __DIR__ . '/../Support/Rendering/AssetWindowFeedback.php';
 
@@ -156,6 +156,8 @@ it('releases a partly refused lookahead while leaving the current picture held',
     ->and($this->window->getPendingRequests())->toBe([])
     ->and($this->leases->getDesiredRequests())->toBe([...$scene, ...$current]);
   expect($this->window->prefetchResources($incoming, 4))->toBe(AssetHoldPreparationState::REFUSED)
+    ->and($this->window->isPendingOverBudget($incoming))->toBeTrue()
+    ->and($this->window->isPendingOverBudget([$this->a]))->toBeFalse()
     ->and($this->leases->getDesiredRequests())->toBe([...$scene, ...$current]);
 
   expect($this->window->selectResources($incoming, 5))->toBe(AssetHoldPreparationState::WAITING)
@@ -166,6 +168,22 @@ it('releases a partly refused lookahead while leaving the current picture held',
   expect($this->window->selectResources($incoming, 6))->toBe(AssetHoldPreparationState::READY)
     ->and($this->window->getCurrentRequests())->toBe($required)
     ->and($this->leases->getDesiredRequests())->toBe([...$scene, ...$required]);
+});
+
+it('distinguishes a missing image from capacity pressure even when another image exceeded the budget', function () {
+  $incoming = [$this->a, $this->b];
+  $this->window->prefetchResources($incoming, 1);
+  [$blocked, $missing] = $this->window->getPendingRequests();
+  replyAssetWindow($this->leases, [$blocked], 'refused');
+  $this->leases->applyFeedback(AssetHoldFeedback::fromArray([
+    'holds' => [['id' => $missing->id, 'revision' => $missing->revision, 'attempt' => 1,
+      'state' => 'refused', 'reason' => 'missing']],
+    'holdCapacity' => createTestAssetHoldCapacity(0, 0),
+  ]));
+  expect($this->window->isPendingOverBudget($incoming))->toBeFalse()
+    ->and($this->window->prefetchResources($incoming, 2))->toBe(AssetHoldPreparationState::REFUSED)
+    ->and($this->window->getPendingRequests())->toBeEmpty()
+    ->and($this->window->isPendingOverBudget($incoming))->toBeFalse();
 });
 
 it('separates a declined lookahead from the required admission in the same poll', function () {
@@ -198,4 +216,43 @@ it('keeps the outgoing picture when a once-ready lookahead starts a new file att
   replyAssetWindow($this->leases, $incoming, 'held', 2);
   expect($this->window->selectResources([$this->b], 5))->toBe(AssetHoldPreparationState::READY)
     ->and($this->window->getCurrentRequests())->toBe($incoming);
+});
+
+it('declines speculative holds at local capacity and retries only on demand', function (string $limit) {
+  $this->window->selectResources([$this->a], 0);
+  replyAssetWindow($this->leases, $this->window->getPendingRequests());
+  $this->window->selectResources([$this->a], 1);
+  $current = $this->window->getCurrentRequests();
+  if ($limit === 'lease_limit') {
+    $extra = array_fill(0, AssetHoldValidation::MAX_LEASES - count($this->leases->getDesiredRequests()), $this->b);
+    $incoming = [new AssetHoldResource('synthetic/next.png')];
+  } else {
+    $heavy = str_repeat("\x01", AssetHoldValidation::MAX_ASSET_BYTES - 6);
+    $extra = array_fill(0, 100, new AssetHoldResource('old/' . $heavy));
+    $incoming = array_map(fn(int $i) => new AssetHoldResource("$i/" . $heavy), range(1, 80));
+  }
+  $pressure = new AssetHoldScope($this->leases, $extra);
+  try {
+    $before = $this->leases->getDesiredRequests();
+    expect($this->window->prefetchResources($incoming, 2))->toBe(AssetHoldPreparationState::REFUSED)
+      ->and($this->window->prefetchOverBudget)->toBeTrue()
+      ->and($this->window->prefetchResources($incoming, 3))->toBe(AssetHoldPreparationState::REFUSED)
+      ->and($this->window->getPendingRequests())->toBeEmpty()
+      ->and($this->window->getCurrentRequests())->toBe($current)
+      ->and($this->leases->getDesiredRequests())->toBe($before)
+      ->and(fn() => $this->window->selectResources($incoming, 4))->toThrow(InvalidArgumentException::class, 'asset_hold ' . $limit);
+  } finally {
+    $pressure->release();
+  }
+  expect($this->window->selectResources($incoming, 5))->toBe(AssetHoldPreparationState::WAITING);
+  expect($this->window->prefetchOverBudget)->toBeFalse();
+  replyAssetWindow($this->leases, $this->window->getPendingRequests());
+  expect($this->window->selectResources($incoming, 6))->toBe(AssetHoldPreparationState::READY);
+  $this->window->release();
+  expect($this->leases->getDesiredRequests())->toBe($this->scene->getRequests());
+})->with(['lease_limit', 'transaction_limit']);
+
+it('still rejects malformed speculative holds', function () {
+  expect(fn() => $this->window->prefetchResources([new stdClass()], 1))
+    ->toThrow(InvalidArgumentException::class, 'asset_hold schema');
 });

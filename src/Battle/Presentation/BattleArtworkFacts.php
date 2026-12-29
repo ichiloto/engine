@@ -27,8 +27,7 @@ final class BattleArtworkFacts
 
   public function addPose(BattlerPose $pose): void
   {
-    foreach ($pose->getDeclaredSourceCells() as $cell) {
-      $artwork = $pose->getArtworkForCell($this->assetRoot, $cell);
+    foreach ($pose->getArtworkForCells($this->assetRoot, $pose->getDeclaredSourceCells()) as $artwork) {
       if ($artwork !== null) { $this->addArtwork($artwork); }
     }
   }

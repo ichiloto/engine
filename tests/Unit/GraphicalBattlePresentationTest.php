@@ -567,6 +567,31 @@ beforeEach(function () {
   $this->root = __DIR__ . '/../Fixtures/Renderer';
 });
 
+it('samples one sheet geometry per pose batch and picks up replacements in the next batch', function () {
+  $name = 'batch-' . bin2hex(random_bytes(6)) . '.png';
+  $path = $this->root . '/' . $name;
+  $pose = new BattlerPose($name, columns: 2, frames: [0, 1]);
+  try {
+    \Tests\Support\Rendering\writeTestPng($path, 32, 16);
+    $batch = $pose->getArtworkForCells($this->root, [1, 0, 1]);
+    expect($batch->current()->sourceRect->x)->toBe(16);
+    \Tests\Support\Rendering\writeTestPng($path, 48, 16);
+    $batch->next();
+    expect($batch->current()->width)->toBe(16)->and($batch->current()->sourceRect->x)->toBe(0);
+    $batch->next();
+    expect($batch->current()->sourceRect->x)->toBe(16)
+      ->and($pose->getArtworkForCells($this->root, [1])->current()->sourceRect->x)->toBe(24)
+      ->and($pose->getArtworkForCell($this->root, 1)->width)->toBe(24);
+    \Tests\Support\Rendering\writeTestPng($path, 49, 16);
+    expect(fn() => $pose->getArtworkForCells($this->root, [0])->current())->toThrow(InvalidArgumentException::class);
+  } finally {
+    if (is_file($path)) { unlink($path); }
+  }
+  expect(iterator_to_array($pose->getArtworkForCells($this->root, [])))->toBe([])
+    ->and(iterator_to_array($pose->getArtworkForCells($this->root, [0, 1])))->toBe([null, null])
+    ->and(fn() => $pose->getArtworkForCells($this->root, [2])->current())->toThrow(InvalidArgumentException::class);
+});
+
 final class GraphicalCommandFixtureAction extends \Ichiloto\Engine\Battle\BattleAction
 {
   public int $executions = 0;

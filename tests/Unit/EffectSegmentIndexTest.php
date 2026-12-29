@@ -39,3 +39,24 @@ it('keeps inspection independent of traversal and follows replacement drawings i
     ->and($session->getActiveSegments())->toBe($timeline->playbackSegments)
     ->and($preview->currentFrame)->toBe(4);
 });
+
+it('keeps each effect layer in authored order while inspecting and replacing segments', function () {
+  $tone = \Ichiloto\Engine\Animations\Timelines\EffectTrackType::TONE;
+  $segments = [
+    7 => ['layer' => 'tone', 'startFrame' => 2, 'endFrame' => 4],
+    2 => ['layer' => 'image', 'startFrame' => 0, 'endFrame' => 3],
+    4 => ['layer' => 'tone', 'startFrame' => 0, 'endFrame' => 1],
+  ];
+  $timeline = new CompiledEffectTimeline('check', 'v1', playbackSegments: $segments, defaults: ['lengthFrames' => 5]);
+  $session = new EffectPlaybackSession($timeline);
+  $sample = clone $session;
+  $sample->seek(4);
+  expect($sample->getActiveSegments())->toBe([$segments[7]])
+    ->and($sample->getLayerSegments($tone))->toBe([$segments[7], $segments[4]]);
+  $timeline->playbackSegments = [$segments[2]];
+  expect($session->getLayerSegments($tone))->toBe([])
+    ->and($sample->getActiveSegments())->toBe([])
+    ->and($sample->getLayerSegments($tone))->toBe([])
+    ->and($session->currentFrame)->toBe(0)
+    ->and($sample->currentFrame)->toBe(4);
+});

@@ -206,3 +206,38 @@ it('validates refusal message bytes without truncating backend diagnostics or ad
     expect(fn() => ($this->reply)([[...$status, 'message' => $bad]]))->toThrow(InvalidArgumentException::class, 'UTF-8');
   }
 });
+
+it('commits ordered feedback and the final capacity together across an image session change', function () {
+  $request = $this->leases->replaceImages($this->a, [$this->image])[0];
+  $this->leases->startSession(true);
+  $old = ($this->reply)([($this->status)($request, 'held', 3)]);
+  $this->leases->applyFeedback($old);
+  $first = ($this->reply)([($this->status)($request, 'pending')]);
+  $ready = ($this->reply)([($this->status)($request, 'held')]);
+  $last = ($this->reply)([]);
+  $this->leases->assertFeedbacks([$first, $ready, $last], true);
+  expect($this->leases->capacity)->toBe($old->capacity)
+    ->and($this->leases->getStatuses($this->a))->toBe($old->statuses);
+
+  $this->leases->applyFeedbackBatch([$first, $ready, $last], startSession: true);
+  expect($this->leases->capacity)->toBe($last->capacity)
+    ->and($this->leases->getStatuses($this->a))->toBe($ready->statuses)
+    ->and($this->leases->getReadiness($this->a))->toBe(AssetHoldReadiness::READY);
+});
+
+it('leaves every owner and capacity intact after a late contradictory image reply', function () {
+  $one = $this->leases->replaceImages($this->a, [$this->image])[0];
+  $two = $this->leases->replaceImages($this->b, [$this->image])[0];
+  $this->leases->startSession(true);
+  $before = ($this->reply)([($this->status)($one, 'held')]);
+  $this->leases->applyFeedback($before);
+  $batch = [
+    ($this->reply)([($this->status)($one, 'ended')]),
+    ($this->reply)([($this->status)($two, 'held')]),
+    ($this->reply)([($this->status)($two, 'refused')]),
+  ];
+  expect(fn() => $this->leases->applyFeedbackBatch($batch))->toThrow(LogicException::class, 'Contradictory')
+    ->and($this->leases->capacity)->toBe($before->capacity)
+    ->and($this->leases->getStatuses($this->a))->toBe($before->statuses)
+    ->and($this->leases->getStatuses($this->b))->toBe([]);
+});

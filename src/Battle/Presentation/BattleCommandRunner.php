@@ -51,6 +51,8 @@ final class BattleCommandRunner
   private ?BattleCommandResourceStream $resourceStream = null;
   private bool $playbackStarted = false;
   private float $deferredStageSeconds = 0;
+  /** @var list<int> */
+  private array $arenaReturns = [];
   /** @var array<int, int> */
   private array $stageExposures = [];
   private ?bool $reducedExposures = null;
@@ -147,6 +149,7 @@ final class BattleCommandRunner
       $this->resourceStream = $this->context->ui->createCommandResourceStream($this->playback, RuntimeClock::getSeconds());
       if ($this->resourceStream !== null) {
         $this->context->ui->setCommandResourceStream($this->resourceStream);
+        $this->arenaReturns = $this->playback->plan->getCinematicReturnFrames();
       }
       $this->resourcePreparation = $this->resourceStream?->initialPreparation
         ?? $this->context->ui->prepareCommandResources($this->playback,
@@ -211,11 +214,13 @@ final class BattleCommandRunner
       // This update includes time spent waiting. It cannot be charged to the command's first frame.
       $seconds = 0;
     }
+    $previousFrame = $this->playback->session->currentFrame;
     $active = max(0, $seconds);
     if ($active > 0 && !$this->playback->isPaused) {
       $active += $this->deferredStageSeconds;
       $this->deferredStageSeconds = 0;
     }
+    $active = $this->playback->consumeArenaReturnTime($active);
     $remaining = $this->limitStageAdvance($active);
     $defer = $active - $remaining;
     do {
@@ -242,6 +247,12 @@ final class BattleCommandRunner
       // breaks above and discards any remainder, including the deferred part.
       if ($remaining <= 0 && $defer > 0) { $this->deferredStageSeconds = $defer; }
     } while ($remaining > 0);
+    foreach ($this->arenaReturns as $frame) {
+      if ($previousFrame < $frame && $this->playback->session->currentFrame >= $frame) {
+        $this->playback->beginArenaReturn();
+        break;
+      }
+    }
     if ($this->executionRefusal !== null && $this->playback->isCancelled) {
       $this->beginRefusal($this->executionRefusal);
     }
@@ -251,18 +262,26 @@ final class BattleCommandRunner
     }
   }
 
-  /** Stop on the last visible tick only when the update would skip a whole transition picture. */
+  /** Give the returned field a full first exposure. Other transition drawings only need a guard against skipping. */
   private function limitStageAdvance(float $seconds): float
   {
     if ($seconds <= 0 || $this->resourceStream === null) { return $seconds; }
     $reduced = Accessibility::prefersReducedMotion();
     if ($this->reducedExposures !== $reduced) {
-      $this->stageExposures = $this->playback->plan->getCinematicTransitionExposures($reduced);
+      // Playback moves forward. Consume each boundary once, even on long films.
+      $this->stageExposures = array_reverse($this->playback->plan->getCinematicTransitionExposures($reduced), true);
       $this->reducedExposures = $reduced;
     }
     $now = $this->playback->elapsedSeconds;
-    foreach ($this->stageExposures as $start => $end) {
-      if ($start <= $this->playback->session->currentFrame) { continue; }
+    while (($start = array_key_last($this->stageExposures)) !== null) {
+      if ($start <= $this->playback->session->currentFrame) {
+        array_pop($this->stageExposures);
+        continue;
+      }
+      $end = $this->stageExposures[$start];
+      if (in_array($start, $this->arenaReturns, true)) {
+        return min($seconds, max(0.0, $this->playback->getElapsedSecondsAtFrame($start) - $now));
+      }
       if ($now + $seconds < $this->playback->getElapsedSecondsAtFrame($end)) { break; }
       return max(0.0, $this->playback->getElapsedSecondsAtFrame($end - 1) - $now);
     }

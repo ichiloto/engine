@@ -23,7 +23,7 @@ use Ichiloto\Engine\Rendering\Assets\AssetHoldLeases;
 /** The sole event consumer for a shared renderer connection. No input/action mapping. */
 final class RendererClient implements \Ichiloto\Engine\Rendering\Text\TextPreparationProviderInterface
 {
-  /** @var SplQueue<array{event: RendererEvent, held: ?list<string>, reset: int, bytes: int}> */
+  /** @var SplQueue<RendererKeySample> */
   private SplQueue $keys;
   /** Discrete eligibility belongs to the dequeued key and expires on an input reset. */
   private ?bool $lastPollPress = null;
@@ -207,20 +207,20 @@ final class RendererClient implements \Ichiloto\Engine\Rendering\Text\TextPrepar
             throw new RendererTransportException('Renderer client queue capacity exceeded; incoming batch rejected.',
               $this->transport->getDiagnostics(), $this->transport->getExitCode());
           }
-          $admittedKeys[$index] = ['event' => $event, 'held' => $held, 'reset' => $inputResetGeneration, 'bytes' => $eventBytes];
+          $admittedKeys[$index] = new RendererKeySample($event, $held, $inputResetGeneration, $eventBytes);
         } else {
           $events++;
         }
         $bytes += $eventBytes;
       }
-      if ($assetFeedbacks !== []) {
-        try { $this->assetHolds->assertFeedbacks($assetFeedbacks, $assetSessionSupport); }
-        catch (LogicException $error) { throw new RendererProtocolException('Invalid asset hold transition: ' . $error->getMessage(), previous: $error); }
-      }
       if ($keys > $this->maxPendingKeys || $transitions > $this->maxPendingKeys || $events + $textReplies + $assetReplies > $this->maxPendingEvents
         || $bytes + $textReplyBytes + $assetReplyBytes > $this->maxQueuedBytes) {
         throw new RendererTransportException('Renderer client queue capacity exceeded; incoming batch rejected.',
           $this->transport->getDiagnostics(), $this->transport->getExitCode());
+      }
+      if ($assetFeedbacks !== [] || $assetSessionSupport !== null) {
+        try { $this->assetHolds->applyFeedbackBatch($assetFeedbacks, $assetSessionSupport); }
+        catch (LogicException $error) { throw new RendererProtocolException('Invalid asset hold transition: ' . $error->getMessage(), previous: $error); }
       }
       foreach ($batch as $index => $event) {
         if (isset($suppressedKeys[$index])) { continue; }
@@ -256,8 +256,6 @@ final class RendererClient implements \Ichiloto\Engine\Rendering\Text\TextPrepar
       $this->heldControls = $heldControls;
       $this->quarantinedControls = $quarantinedControls;
       $this->frameAcknowledgements = $acknowledgements;
-      if ($assetSessionSupport !== null) { $this->assetHolds->startSession($assetSessionSupport); }
-      foreach ($assetFeedbacks as $feedback) { $this->assetHolds->applyFeedback($feedback); }
       $this->textRequests->acceptReplies($batch);
       if (!$this->isRunning() || array_any($batch, static fn(RendererEvent $event) => $event->type === RendererEventType::CLOSE_REQUESTED)) {
         $this->textSessionActive = false;
@@ -286,14 +284,14 @@ final class RendererClient implements \Ichiloto\Engine\Rendering\Text\TextPrepar
       return null;
     }
     $sample = $this->keys->dequeue();
-    $event = $sample['event'];
+    $event = $sample->event;
     $this->lastPollPress = match (true) {
-      $sample['reset'] !== $this->inputResetGeneration => false,
+      $sample->resetGeneration !== $this->inputResetGeneration => false,
       $event->repeat === null => null,
       default => !$event->repeat,
     };
-    $this->lastPressHeldKeys = $this->lastPollPress === true ? $sample['held'] : null;
-    $this->queuedBytes -= $sample['bytes'];
+    $this->lastPressHeldKeys = $this->lastPollPress === true ? $sample->held : null;
+    $this->queuedBytes -= $sample->bytes;
     LatencyTrace::keyStage($event, 'client.key.dequeued', activate: true);
     $this->traceQueue();
     return $event->key;
@@ -365,7 +363,7 @@ final class RendererClient implements \Ichiloto\Engine\Rendering\Text\TextPrepar
   /** Clear buffered gameplay keys, optionally including one bounded upstream pass. */
   public function resetKeys(bool $drainBufferedInput = false): void
   {
-    $this->quarantinedControls = $this->heldControls;
+    $this->quarantinedControls = array_fill_keys(array_keys($this->heldControls), true);
     $this->clearKeys();
     if ($drainBufferedInput) {
       try {
@@ -380,7 +378,7 @@ final class RendererClient implements \Ichiloto\Engine\Rendering\Text\TextPrepar
   {
     $this->lastPollPress = $this->lastPressHeldKeys = null;
     while (! $this->keys->isEmpty()) {
-      $this->queuedBytes -= $this->keys->dequeue()['bytes'];
+      $this->queuedBytes -= $this->keys->dequeue()->bytes;
     }
     $this->drainKeyTransitions();
     $this->traceQueue();
@@ -388,7 +386,7 @@ final class RendererClient implements \Ichiloto\Engine\Rendering\Text\TextPrepar
 
   private function traceQueue(): void
   {
-    LatencyTrace::queue($this->keys->count(), $this->keys->isEmpty() ? null : $this->keys->bottom()['event']);
+    LatencyTrace::queue($this->keys->count(), $this->keys->isEmpty() ? null : $this->keys->bottom()->event);
   }
 
   public function send(RendererMessage $message): void

@@ -13,8 +13,10 @@ use Ichiloto\Engine\Animations\Timelines\EffectPresentation;
 use Ichiloto\Engine\Animations\Timelines\EffectStraightFlightFallback;
 use Ichiloto\Engine\Animations\Timelines\EffectTrackType;
 use Ichiloto\Engine\Audio\AudioPlayback;
+use Ichiloto\Engine\Core\Clocks\RuntimeClock;
 use Ichiloto\Engine\Core\Vector2;
 use Ichiloto\Engine\Entities\Interfaces\CharacterInterface;
+use Ichiloto\Engine\Rendering\Presentation\FrameSubmission;
 use Throwable;
 
 /**
@@ -31,7 +33,6 @@ final class BattleCommandPlayback implements BattleEffectPlayback
   private Closure $presentCue;
   private bool $resolved = false;
   private bool $cancelled = false;
-  private readonly bool $hasAuthoredReactions;
   public private(set) string $phase = 'advance';
   public private(set) ?Throwable $presentationFailure = null;
   /** @var array<int, BattlePoseRole> Reactions from actual resolved outcomes, keyed by combatant instance. */
@@ -40,14 +41,14 @@ final class BattleCommandPlayback implements BattleEffectPlayback
   private array $recordedHits = [];
   /** @var array<int, BattlePoseRole> Resting presentation before the command changes combat state. */
   private array $initialRestRoles = [];
-  /** @var list<BattlePoseRole> */
-  private array $authoredConditionReactions = [];
   /** @var array<int, array{hp: int, until: int}> Keep pre-hit vitals and pose until the recipient sees the result. */
   private array $deferredResults = [];
   private array $reactionFrames = [];
   private ?int $impactFrame = null;
   public private(set) float $elapsedSeconds = 0;
   private bool $paused = false;
+  private bool $preparingArenaReturn = false;
+  private ?FrameSubmission $arenaSubmission = null;
   private ?BattleFlightClock $flightClock = null;
   private ?float $arenaWidth = null;
   /** @var ?Closure(self, string, string, ?string, ?array, ?float, ?string, ?string): array<int, DetachedPosePoint> */
@@ -91,25 +92,35 @@ final class BattleCommandPlayback implements BattleEffectPlayback
     foreach ([$actor, ...$targets] as $battler) {
       $this->initialRestRoles[spl_object_id($battler)] = BattlePoseRole::getRestingRole($battler);
     }
-    $this->hasAuthoredReactions = array_any($plan->timeline->playbackSegments,
-      static fn(array $segment): bool => $segment['layer'] === EffectTrackType::BATTLER_REACTION->value);
-    if ($this->hasAuthoredReactions) {
-      foreach ($plan->timeline->playbackSegments as $segment) {
-        if ($segment['layer'] !== EffectTrackType::BATTLER_REACTION->value) { continue; }
-        foreach ($segment['drawCommands'] as $command) {
-          $role = BattlePoseRole::from($command['payload']['role']);
-          if ($role->isConditionPose() && !in_array($role, $this->authoredConditionReactions, true)) {
-            $this->authoredConditionReactions[] = $role;
-          }
-        }
-      }
-    }
     $this->session = new EffectPlaybackSession($plan->timeline, false);
     $this->resolve = Closure::fromCallable($resolve);
     $this->presentCue = Closure::fromCallable($presentCue);
   }
 
   public function begin(): void { $this->dispatch($this->session->takeCurrentFrameCues()); }
+
+  public function beginArenaReturn(): void
+  {
+    $this->preparingArenaReturn = true;
+  }
+
+  /** The graphical host requests the same receipt while this opening sample is on screen. */
+  public function requestArenaSubmission(): ?FrameSubmission
+  {
+    if (!$this->preparingArenaReturn || $this->isPaused || $this->isCompleted) { return null; }
+    return $this->arenaSubmission ??= new FrameSubmission();
+  }
+
+  /** Sessions without a graphical host advance normally. The frame pump owns delivery and timeout recovery. */
+  public function consumeArenaReturnTime(float $seconds): float
+  {
+    if ($seconds <= 0 || $this->isPaused || !$this->preparingArenaReturn) { return $seconds; }
+    if ($this->arenaSubmission !== null && $this->arenaSubmission->queuedAt === null) { return 0.0; }
+    $this->preparingArenaReturn = false;
+    $queuedAt = $this->arenaSubmission?->queuedAt;
+    $this->arenaSubmission = null;
+    return $queuedAt === null ? $seconds : min($seconds, max(0.0, RuntimeClock::getSeconds() - $queuedAt));
+  }
 
   /** Keep the recorded pre-impact role available until its final sample has passed.
    * @return list<BattlePoseRole>
@@ -118,7 +129,15 @@ final class BattleCommandPlayback implements BattleEffectPlayback
   {
     if ($this->isCompleted || !in_array($battler, $this->targets, true) && $battler !== $this->actor) { return []; }
     $id = spl_object_id($battler);
-    $roles = in_array($battler, $this->targets, true) ? $this->authoredConditionReactions : [];
+    $roles = [];
+    if (in_array($battler, $this->targets, true)) {
+      foreach ($this->session->getLayerSegments(EffectTrackType::BATTLER_REACTION) as $segment) {
+        foreach ($segment['drawCommands'] as $command) {
+          $role = BattlePoseRole::from($command['payload']['role']);
+          if ($role->isConditionPose() && !in_array($role, $roles, true)) { $roles[] = $role; }
+        }
+      }
+    }
     foreach ([$this->initialRestRoles[$id] ?? null, $this->reactions[$id] ?? null] as $role) {
       if ($role?->isConditionPose() && !in_array($role, $roles, true)) { $roles[] = $role; }
     }
@@ -522,8 +541,9 @@ final class BattleCommandPlayback implements BattleEffectPlayback
   /** @return array{role: BattlePoseRole, seconds: float}|null */
   public function getAuthoredReaction(CharacterInterface $battler, bool $reducedMotion): ?array
   {
-    if (!$this->hasAuthoredReactions || $reducedMotion || $this->cancelled || $this->isCompleted
-      || $this->plan->resultsOnly || !in_array($battler, $this->targets, true)) { return null; }
+    if ($reducedMotion || $this->cancelled || $this->isCompleted || $this->plan->resultsOnly
+      || !in_array($battler, $this->targets, true)
+      || $this->session->getLayerSegments(EffectTrackType::BATTLER_REACTION) === []) { return null; }
 
     $frame = $this->session->currentFrame;
     $active = $this->session->getActiveSegments($frame);
@@ -725,6 +745,12 @@ final class BattleCommandPlayback implements BattleEffectPlayback
     }
     return [...EffectSegmentComposition::compose($segments, $presentation, $terminal ? null : $reducedMotion),
       ...EffectSegmentComposition::compose($resultEffects, $presentation, $terminal ? null : $reducedMotion)];
+  }
+
+  /** Rest drawings and independently timed result tracks can supply their own tones. */
+  public function canApplyTone(bool $reducedMotion): bool
+  {
+    return $reducedMotion || $this->resultEffects !== [] || $this->session->getLayerSegments(EffectTrackType::TONE) !== [];
   }
 
   public function startResultEffect(CharacterInterface $target, int $frame, CompiledEffectTimeline $timeline,
