@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Ichiloto\Engine\Battle\Presentation;
 
+use Ichiloto\Engine\Entities\Inventory\InventoryIcon;
+
 /** Semantic window content, without terminal padding or selection styling. */
 final readonly class BattleHudRow
 {
@@ -17,5 +19,6 @@ final readonly class BattleHudRow
     public ?string $iconRole = null,
     public bool $hasAlternative = false,
     public bool $tutorialTarget = false,
+    public ?InventoryIcon $inventoryIcon = null,
   ) {}
 }

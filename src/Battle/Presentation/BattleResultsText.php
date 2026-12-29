@@ -45,8 +45,10 @@ final class BattleResultsText
             $width));
         }
         if ($rewards->items !== []) { $lines[] = Vocabulary::getTerm('battle.items'); }
+        $hasIcons = BattleResultsContent::hasItemIcons($rewards);
         foreach ($rewards->items as $item) {
-          $lines[] = sprintf('%s x%d', $item['name'], $item['quantity'])
+          $name = $hasIcons ? $item['icon']->formatLabel($item['name']) : $item['name'];
+          $lines[] = sprintf('%s x%d', $name, $item['quantity'])
             . (isset($item['received']) && $item['received'] !== $item['quantity']
               ? sprintf(' (retained %d)', $item['received']) : '');
         }

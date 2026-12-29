@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Ichiloto\Engine\UI\Presentation;
 
-use Ichiloto\Engine\Entities\Inventory\Equipment;
+use Ichiloto\Engine\Entities\Inventory\InventoryIcon;
 use Ichiloto\Engine\Rendering\Sprites\PngAssetPreflight;
 
 use Ichiloto\Engine\Core\Menu\ShopMenu\Modes\PurchaseConfirmationMode;
@@ -86,7 +86,7 @@ final class ShopMenuPresentation
         $columns = [new MenuRowColumn(max(mb_strlen($total), strlen((string)$mode->maxQuantity))),
           new MenuRowColumn($arrowCells)];
         $rows = [new MenuRow('item', $item->name, [new MenuRowValue(''), new MenuRowValue('')],
-          icon: $item instanceof Equipment ? CharacterMenuRows::getEquipmentIcon($item) : null),
+          icon: InventoryIcon::fromItem($item)),
           new MenuRow('quantity', Vocabulary::getTerm('shop.quantity', 'Quantity'), [new MenuRowValue((string)$mode->quantity), new MenuRowValue('')]),
           new MenuRow('total', Vocabulary::getTerm('shop.total', 'Total'), [new MenuRowValue($total), new MenuRowValue('')])];
         $y = $content->y;
@@ -112,7 +112,7 @@ final class ShopMenuPresentation
         $price = $item->price * $state->mainPanel->priceRate . ' ' . $symbol;
         $selected = $state->mainPanel->activeItemIndex === $index;
         $rows[] = new MenuRow('item-' . $index, $item->name, [new MenuRowValue($price)],
-          icon: $item instanceof Equipment ? CharacterMenuRows::getEquipmentIcon($item) : null,
+          icon: InventoryIcon::fromItem($item),
           selected: $selected, focused: $selected && !$comparisonFocused);
       }
       $priceCells = max([1, ...array_map(static fn(MenuRow $row) => mb_strlen($row->values[0]->text), $rows)]);

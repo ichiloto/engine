@@ -708,3 +708,48 @@ it('advances one opening attack during renderer admission and leaves the real se
     $runtime->shutdown();
   }
 })->with([true, false]);
+
+it('reserves combat icon families without pinning unrelated menu pages or loot', function () {
+  $art = new \Ichiloto\Engine\Rendering\Presentation\Canvas\CanvasNineSlice('hud.png', new SpriteSourceRect(0, 0, 16, 16));
+  $color = \Ichiloto\Engine\Rendering\Presentation\PresentationColor::rgb(20, 30, 40);
+  $icons = new \Ichiloto\Engine\UI\Presentation\MenuIconRegistry('/synthetic/assets', [
+    'command.summon' => 'summon.png', 'navigation.next' => 'next.png', 'status.crisis' => 'limit.png',
+    'status.state.wet.pending' => 'pending.png', 'status.stat.speed.negative' => 'speed.png',
+    'inventory.tea' => 'drink.png', 'inventory.tonic' => 'drink.png', 'journal.quests' => 'quests.png',
+    'slot.head' => 'equipment.png', 'mastery.node' => 'node.png', 'navigation.previous' => 'previous.png',
+    'notification.reward' => 'gift.png',
+  ], cursor: 'cursor.png');
+  $hud = new \Ichiloto\Engine\Battle\Presentation\BattleUiSkin(
+    array_fill_keys(['panel', 'quiet', 'track', 'hp', 'mp', 'atb', 'selector', 'target', 'queued'], $art),
+    array_fill_keys(['text', 'muted', 'selected', 'focus', 'disabled', 'damage', 'healing', 'mp', 'ink'], $color),
+    icons: $icons);
+  expect($hud->getHudAssetPaths())->toEqualCanonicalizing([
+    'hud.png', 'summon.png', 'next.png', 'limit.png', 'pending.png', 'speed.png', 'drink.png',
+  ])->and($hud->getAssetPaths())->toContain('quests.png', 'equipment.png', 'node.png', 'cursor.png');
+});
+
+it('waits for the loot artwork and releases it without evicting shared battle icons', function () {
+  [, $scene, $runtime] = createActionResourceHost(fn(string $class, array $methods) =>
+    $this->getStubBuilder($class)->disableOriginalConstructor()->onlyMethods($methods)->getStub());
+  $hud = null;
+  try {
+    $hud = \Ichiloto\Engine\Battle\Presentation\BattleArtworkResidency::prepareSkin($runtime, ['drink.png'], []);
+    $results = \Ichiloto\Engine\Battle\Presentation\BattleArtworkResidency::prepareSkin($runtime,
+      ['drink.png', 'loot.png'], $hud->requests);
+    new ReflectionProperty(BattleScene::class, 'resultsArtwork')->setValue($scene, $results);
+    $requests = $runtime->assetHolds->getDesiredRequests();
+    expect($requests)->toHaveCount(2)->and($scene->canPresentResultsFrame())->toBeFalse();
+    foreach ($requests as $request) {
+      $runtime->assetHolds->applyFeedback(\Ichiloto\Engine\Rendering\Assets\AssetHoldFeedback::fromArray([
+        'holds' => [['id' => $request->id, 'revision' => $request->revision, 'attempt' => 1,
+          'state' => 'held', 'regionBytes' => 256, 'baseBytes' => 0]],
+        'holdCapacity' => createTestAssetHoldCapacity(0, 0)]));
+      if ($request->resource->asset === 'drink.png') { expect($scene->canPresentResultsFrame())->toBeFalse(); }
+    }
+    expect($scene->canPresentResultsFrame())->toBeTrue();
+    $scene->endResults();
+    expect($runtime->assetHolds->getDesiredRequests())->toBe($hud->requests);
+    $hud->release();
+    expect($runtime->assetHolds->getDesiredRequests())->toBe([]);
+  } finally { $scene->endResults(); $hud?->release(); $runtime->shutdown(); }
+});

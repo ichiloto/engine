@@ -19,6 +19,9 @@ final class BattlerConditions
     'magicAttack' => 'MAT', 'magicDefence' => 'MDF', 'speed' => 'SPD',
     'grace' => 'GRC', 'evasion' => 'EVA'];
 
+  public const string CRISIS_ICON_ROLE = 'status.crisis';
+  public const string STAT_ICON_ROLE_PREFIX = 'status.stat.';
+
   /** The theme icon role group every state badge draws from: `status.state.<stateId>`. */
   public const string STATE_ICON_ROLE_PREFIX = 'status.state.';
   /** The suffix of the role a pending state's badge draws: `status.state.<stateId>.pending`. */
@@ -65,7 +68,7 @@ final class BattlerConditions
     $entries = [];
     if ($battler instanceof Character && ($ability = $battler->crisisAbility) !== null && $ability->isActive($battler)) {
       $entries[] = ['key' => 'crisis', 'name' => $ability->name, 'description' => $ability->description,
-        'glyph' => $ability->label, 'iconKey' => 'status.crisis', 'symbol' => 'crisis',
+        'glyph' => $ability->label, 'iconKey' => self::CRISIS_ICON_ROLE, 'symbol' => 'crisis',
         'label' => $ability->label, 'badge' => $ability->label, 'polarity' => 'positive', 'magnitude' => null];
     }
     foreach ($battler->states ?? [] as $instance) {
@@ -99,7 +102,7 @@ final class BattlerConditions
         'name' => $name . ' ' . $sign . $stage,
         'description' => sprintf('%s is at stage %s%d for this battle.', $name, $sign, $stage),
         'glyph' => $name . ' ' . $sign . $stage,
-        'iconKey' => 'status.stat.' . $stat . '.' . $polarity, 'symbol' => 'stat:' . $stat,
+        'iconKey' => self::STAT_ICON_ROLE_PREFIX . $stat . '.' . $polarity, 'symbol' => 'stat:' . $stat,
         'label' => $label, 'badge' => $label . $sign . $stage,
         'polarity' => $polarity, 'magnitude' => abs($stage)];
     }

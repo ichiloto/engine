@@ -6,6 +6,7 @@ namespace Ichiloto\Engine\UI\Presentation;
 
 use Ichiloto\Engine\Entities\Enumerations\WeaponType;
 use Ichiloto\Engine\Entities\Inventory\EquipmentIcon;
+use Ichiloto\Engine\Entities\Inventory\InventoryIcon;
 use Ichiloto\Engine\Entities\Inventory\EquipmentSlotType;
 use Ichiloto\Engine\Rendering\Presentation\Canvas\CanvasImage;
 use Ichiloto\Engine\Rendering\Presentation\Canvas\CanvasNineSlice;
@@ -37,14 +38,16 @@ final readonly class MenuIconRegistry
     $this->icons = $copy;
   }
 
-  public function asset(WeaponType|EquipmentSlotType|string|null $metadata): ?string
+  public function asset(WeaponType|EquipmentSlotType|InventoryIcon|string|null $metadata): ?string
   {
     if ($metadata === null) { return null; }
+    $inventory = $metadata instanceof InventoryIcon;
+    if ($inventory) { $metadata = $metadata->role; }
     $type = EquipmentIcon::resolveType($metadata);
     $semantic = is_string($metadata) ? $metadata : EquipmentIcon::getRole($metadata);
     // Known types retain their own symbol when optional artwork is unavailable, never another item's icon.
     foreach (array_unique(array_filter([$this->icons[$semantic] ?? null,
-      $type === null ? ($this->icons['unknown'] ?? null) : null])) as $asset) {
+      !$inventory && $type === null ? ($this->icons['unknown'] ?? null) : null])) as $asset) {
       if (PngAssetPreflight::getAvailableSize($this->assetRoot, $asset) !== null) { return $asset; }
     }
     return null;

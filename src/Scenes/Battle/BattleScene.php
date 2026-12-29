@@ -33,7 +33,6 @@ use Ichiloto\Engine\Battle\Presentation\BattleHudSnapshot;
 use Ichiloto\Engine\Battle\Presentation\BattleResultsSkin;
 use Ichiloto\Engine\Audio\AudioManager;
 use Ichiloto\Engine\Battle\Presentation\BattleResultsPlayback;
-use Ichiloto\Engine\Battle\Presentation\BattleProgression;
 use Ichiloto\Engine\Battle\Presentation\GraphicalBattleResults;
 use Ichiloto\Engine\Battle\Presentation\BattlePauseSkin;
 use Ichiloto\Engine\IO\InputManager;
@@ -150,9 +149,9 @@ class BattleScene extends AbstractScene implements CanvasProviderInterface, Play
         $this->resultsBattlefield = null;
       }
       if ($this->resultsBattlefield !== null && $runtime !== null) {
-        $actors = array_map(static fn(BattleProgression $award): string => $award->after->actorId, $rewards->progression);
-        $this->resultsArtwork = BattleArtworkResidency::prepareSkin($runtime,
-          $this->resultsSkin->getAssetPaths($actors), $this->getBattleResourceRequests());
+        $paths = GraphicalBattleResults::getAssetPaths($this->resultsSkin, $rewards,
+          $this->findControlsTheme($runtime->getAssetRoot()));
+        $this->resultsArtwork = BattleArtworkResidency::prepareSkin($runtime, $paths, $this->getBattleResourceRequests());
       }
     }
     // Only the graphical results animate their counts; the terminal projection shows final values.
@@ -735,7 +734,7 @@ class BattleScene extends AbstractScene implements CanvasProviderInterface, Play
         throw new RuntimeException('An explicit battleArena requires a battle presentation catalog.');
       }
       if ($catalog !== null) {
-        $uiAssetPaths = [...($catalog->ui?->skin?->getAssetPaths() ?? []),
+        $uiAssetPaths = [...($catalog->ui?->skin?->getHudAssetPaths() ?? []),
           ...($this->findControlsTheme($runtime->getAssetRoot())?->getControlAssetPaths() ?? [])];
         $presentation = GraphicalBattlePresentation::prepare($config, $catalog, $runtime->getAssetRoot(),
           ProjectConfig::findForGame($this->getGame()));

@@ -7,7 +7,7 @@ use Ichiloto\Engine\Audio\Enumerations\SystemSound;
 use Exception;
 use Ichiloto\Engine\Core\Menu\QuantitySelector;
 use Ichiloto\Engine\Entities\Inventory\InventoryItem;
-use Ichiloto\Engine\Entities\Inventory\EquipmentIcon;
+use Ichiloto\Engine\Entities\Inventory\InventoryIcon;
 use Ichiloto\Engine\Entities\Party;
 use Ichiloto\Engine\UI\Text\TerminalMenuRow;
 use Ichiloto\Engine\IO\Enumerations\AxisName;
@@ -234,7 +234,7 @@ class PurchaseConfirmationMode extends ShopMenuMode
     $width = min(51, $this->state->mainPanel->getContentWidth());
     $content = [
       "",
-      TerminalMenuRow::compose($this->item === null ? 'N/A' : EquipmentIcon::getItemLabel($this->item),
+      TerminalMenuRow::compose($this->item === null ? 'N/A' : InventoryIcon::fromItem($this->item)->formatLabel($this->item->name),
         (string)$this->quantity, $width, prefix: ' ', separator: ' x ', valueWidth: 2),
       " -------------------------------------------------- ",
       TerminalMenuRow::compose('', "{$this->totalPrice} {$this->symbol}", $width, prefix: ' '),

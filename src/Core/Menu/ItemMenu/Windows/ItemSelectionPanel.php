@@ -6,7 +6,7 @@ use Ichiloto\Engine\IO\ActionHints;
 use Ichiloto\Engine\Core\Interfaces\CanFocus;
 use Ichiloto\Engine\Core\Rect;
 use Ichiloto\Engine\Entities\Inventory\InventoryItem;
-use Ichiloto\Engine\Entities\Inventory\EquipmentIcon;
+use Ichiloto\Engine\Entities\Inventory\InventoryIcon;
 use Ichiloto\Engine\UI\Text\TerminalMenuRow;
 use Ichiloto\Engine\Scenes\Game\States\ItemMenuState;
 use Ichiloto\Engine\UI\Windows\Interfaces\BorderPackInterface;
@@ -181,7 +181,7 @@ class ItemSelectionPanel extends Window implements CanFocus
     foreach (array_slice($this->items, $first, $this->pageSize) as $row => $item) {
       $index = $first + $row;
       $prefix = $index === $this->activeIndex ? '>' : ' ';
-      $content[$row] = TerminalMenuRow::compose(EquipmentIcon::getItemLabel($item), (string)$item->quantity,
+      $content[$row] = TerminalMenuRow::compose(InventoryIcon::fromItem($item)->formatLabel($item->name), (string)$item->quantity,
         min(66, $this->getContentWidth()), prefix: " {$prefix} ", valueWidth: 2);
     }
 

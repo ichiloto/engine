@@ -6,7 +6,7 @@ namespace Ichiloto\Engine\UI\Presentation;
 
 use Ichiloto\Engine\Localization\Vocabulary;
 
-use Ichiloto\Engine\Entities\Inventory\Equipment;
+use Ichiloto\Engine\Entities\Inventory\InventoryIcon;
 
 use Ichiloto\Engine\Core\Menu\ItemMenu\Modes\DiscardItemMode;
 use Ichiloto\Engine\Core\Menu\ItemMenu\Modes\SelectIemMenuCommandMode;
@@ -61,7 +61,7 @@ final class ItemMenuPresentation
     foreach ($state->selectionPanel->items as $index => $item) {
       $selected = $state->selectionPanel->activeIndex === $index;
       $rows[] = new MenuRow('item-' . $index, $item->name, [new MenuRowValue((string)$item->quantity)],
-        icon: $item instanceof Equipment ? CharacterMenuRows::getEquipmentIcon($item) : null,
+        icon: InventoryIcon::fromItem($item),
         selected: $selected, focused: $selected && $itemFocus);
     }
     $quantityCells = max([2, ...array_map(fn(MenuRow $row) => mb_strlen($row->values[0]->text), $rows)]);

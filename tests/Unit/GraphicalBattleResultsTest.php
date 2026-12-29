@@ -722,3 +722,59 @@ it('omits graphical confirmation hints and keeps complete paging hints clear of 
     }
   } finally { $provider->setValue(null, $previous); }
 });
+
+it('uses the same inventory identity for reward art and terminal symbols', function () {
+  $root = \Ichiloto\Engine\Tests\Support\TemporaryFixtures::createDirectory('reward-icons');
+  \Tests\Support\Rendering\writeTestPng($root . '/Vial.png', 18, 24);
+  $item = new \Ichiloto\Engine\Entities\Inventory\Items\Item('Remedy', '', '🧪', 5, id: 'item.remedy');
+  $rewards = new BattleRewards(0, 0, [], BattleRewards::snapshotItems([$item]));
+  $playback = new BattleResultsPlayback($rewards, reducedMotion: true);
+  $theme = new \Ichiloto\Engine\UI\Presentation\MenuPresentationCatalog($root,
+    ['schema' => 'ichiloto.menu/1', 'icons' => ['inventory.item.remedy' => 'Vial.png']]);
+  $frame = GraphicalBattleResults::frame(resultsBattlefield(), resultsSkinFixture(), $playback, $theme);
+  expect(array_values(array_filter($frame->images, static fn(CanvasImage $image): bool => $image->asset === 'Vial.png')))
+    ->toHaveCount(1)
+    ->and(array_column(BattleResultsContent::itemLines($rewards), 'name'))->toBe(['Remedy'])
+    ->and(\Ichiloto\Engine\Battle\Presentation\BattleResultsText::getLines($playback, 80))->toContain('🧪 Remedy x1');
+});
+
+it('holds only the earned item pictures from the results theme across reward pages', function () {
+  $root = \Ichiloto\Engine\Tests\Support\TemporaryFixtures::createDirectory('results-assets');
+  foreach (['Drink', 'Sword', 'Shield'] as $name) {
+    \Tests\Support\Rendering\writeTestPng($root . '/' . $name . '.png', 18, 24);
+  }
+  $bindings = ['weapon.sword' => 'Sword.png', 'slot.shield' => 'Shield.png'];
+  $drops = [];
+  foreach (range(1, 4) as $index) {
+    $drops[] = new \Ichiloto\Engine\Entities\Inventory\Items\Item('Drink ' . $index, '', 'o', 5, id: 'drink.' . $index);
+    $bindings['inventory.drink.' . $index] = 'Drink.png';
+  }
+  $drops[] = new \Ichiloto\Engine\Entities\Inventory\Weapons\Weapon('Blade', '', '/', 5,
+    equipmentType: \Ichiloto\Engine\Entities\Enumerations\WeaponType::SWORD, id: 'weapon.first');
+  $theme = new \Ichiloto\Engine\UI\Presentation\MenuPresentationCatalog($root,
+    ['schema' => 'ichiloto.menu/1', 'icons' => $bindings]);
+  $loot = new BattleRewards(0, 0, [], BattleRewards::snapshotItems($drops));
+  $skin = resultsSkinFixture();
+  $paths = GraphicalBattleResults::getAssetPaths($skin, $loot, $theme);
+  $playback = new BattleResultsPlayback($loot, reducedMotion: true);
+  $pageAssets = static fn(): array => array_column(
+    GraphicalBattleResults::frame(resultsBattlefield(), $skin, $playback, $theme)->images, 'asset');
+  expect($playback->pageCount())->toBe(2)
+    ->and($pageAssets())->toContain('Drink.png')->not->toContain('Sword.png');
+  $playback->navigate(1);
+  expect($pageAssets())->toContain('Sword.png')->not->toContain('Drink.png', 'Shield.png');
+  expect(array_values(array_diff($paths, $skin->getAssetPaths([]))))->toEqualCanonicalizing(['Drink.png', 'Sword.png'])
+    ->and(GraphicalBattleResults::getAssetPaths($skin, $loot, null))->toBe($skin->getAssetPaths([]))
+    ->and(GraphicalBattleResults::getAssetPaths($skin, new BattleRewards(0, 0, [], []), $theme))->toBe($skin->getAssetPaths([]));
+});
+
+it('keeps the inventory symbol in terminal loot when it exceeds the graphical grid', function () {
+  $symbol = "1\u{FE0F}\u{20E3}";
+  $item = new \Ichiloto\Engine\Entities\Inventory\Items\Item('Token', '', $symbol, 5, id: 'item.token');
+  $rewards = new BattleRewards(0, 0, [], BattleRewards::snapshotItems([$item]));
+  $playback = new BattleResultsPlayback($rewards, reducedMotion: true);
+  $frame = GraphicalBattleResults::frame(resultsBattlefield(), resultsSkinFixture(), $playback);
+  expect(array_column($frame->textLayers, null, 'id')['results-item-icon-0']->runs[0]->text)->toBe('◇')
+    ->and(\Ichiloto\Engine\Battle\Presentation\BattleResultsText::getLines($playback, 80))
+    ->toContain($symbol . ' Token x1');
+});

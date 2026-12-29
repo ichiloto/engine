@@ -82,9 +82,10 @@ final class GraphicalBattleHud
       self::renderHelp($images, $text, $id, $list, new CanvasRectangle($x + 16, $y + $height - 18, $width - 32, 16),
         $skin, $arena, $controls, $fallbacks);
       $rowText = [];
-      // Keep one aligned text column even when some optional icons are unavailable.
-      $iconSpace = $id === 'submenu' && array_any($list->rows,
-        static fn(BattleHudRow $row): bool => isset($icons[$row->iconRole ?? ''])) ? 24 : 0;
+      $rowArt = array_map(static fn(BattleHudRow $row): ?string => $row->inventoryIcon !== null
+        ? $skin->icons?->asset($row->inventoryIcon) : ($icons[$row->iconRole ?? ''] ?? null), $list->rows);
+      $iconSpace = $id === 'submenu' && $list->rows !== [] && array_all($list->rows,
+        static fn(BattleHudRow $row, int $index): bool => $row->inventoryIcon !== null || $rowArt[$index] !== null) ? 24 : 0;
       foreach ($list->rows as $rowIndex => $row) {
         $rowY = $y + ($rowIndex + 1) * $pitch->cellHeight;
         $color = $row->affordable ? $skin->colors['text'] : $skin->colors['disabled'];
@@ -107,10 +108,16 @@ final class GraphicalBattleHud
           }
           if ($row->affordable) { $color = $accent; }
         }
-        if ($iconSpace > 0 && isset($icons[$row->iconRole ?? '']) && $iconRoot !== null) {
-          array_push($images, ...MenuIconRegistry::containAsset($iconRoot, 'hud-submenu-icon-' . $row->index,
-            $icons[$row->iconRole], new CanvasRectangle($x + 40, $rowY + ($pitch->cellHeight - 16) / 2, 16, 16),
-            self::ROW_DECORATION_LAYER, new CanvasRectangle($x + 40, $rowY, 16, $pitch->cellHeight)));
+        if ($iconSpace > 0) {
+          $asset = $rowArt[$rowIndex];
+          if ($asset !== null && $iconRoot !== null) {
+            array_push($images, ...MenuIconRegistry::containAsset($iconRoot, 'hud-submenu-icon-' . $row->index,
+              $asset, new CanvasRectangle($x + 40, $rowY + ($pitch->cellHeight - 16) / 2, 16, 16),
+              self::ROW_DECORATION_LAYER, new CanvasRectangle($x + 40, $rowY, 16, $pitch->cellHeight)));
+          } elseif ($row->inventoryIcon !== null) {
+            self::line($text, 'submenu-icon-' . $row->index, $row->inventoryIcon->gridGlyph,
+              $x + 40, $rowY, 16, $pitch->cellHeight, $color, cellWidth: 8);
+          }
         }
         // The row's own square at its right edge, as menus size their navigation chevrons.
         $alternativeSpace = $row->hasAlternative ? $pitch->cellHeight : 0;

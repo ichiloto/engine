@@ -46,16 +46,16 @@ it('contains replaceable theme command icons and aligns labels independently of 
   mkdir($root);
   $hud = new BattleHudSnapshot(context: new BattleHudListSnapshot('Attack', '', [
     new BattleHudRow(0, 'Attack', true, iconRole: 'command.attack'),
-    new BattleHudRow(1, 'Custom strike (4 MP)', false),
+    new BattleHudRow(1, 'Custom strike (4 MP)', false, iconRole: 'command.skill'),
   ], 0, 0, 4, 2, 1, 1));
   try {
     foreach (['first.png', 'second.png'] as $asset) {
       file_put_contents($root . '/' . $asset, "\x89PNG\r\n\x1a\n\0\0\0\rIHDR" . pack('NN', 32, 16));
-      $arena = getHudTestLayout(new MenuIconRegistry($root, ['command.attack' => $asset]));
+      $arena = getHudTestLayout(new MenuIconRegistry($root, ['command.attack' => $asset, 'command.skill' => $asset]));
       $frame = GraphicalBattleHud::compose($arena, $hud, 'submenu', 0, $root);
       expect(GraphicalBattleHud::preflight($arena, $root))->toBe([$asset => 32 * 16 * 4]);
       $icons = array_values(array_filter($frame->images, fn($image) => str_starts_with($image->id, 'hud-submenu-icon-')));
-      expect($icons)->toHaveCount(1)
+      expect($icons)->toHaveCount(2)
         ->and($icons[0]->asset)->toBe($asset)
         ->and($icons[0]->destination->width)->toBe(16.0)
         ->and($icons[0]->destination->height)->toBe(8.0)
@@ -67,9 +67,10 @@ it('contains replaceable theme command icons and aligns labels independently of 
         ->and(array_column($labels->runs, 'text'))->toBe(['Attack', 'Custom strike (4 MP)']);
     }
     unlink($root . '/first.png');
-    $arena = getHudTestLayout(new MenuIconRegistry($root, ['command.attack' => 'first.png', 'unknown' => 'second.png']));
+    $arena = getHudTestLayout(new MenuIconRegistry($root, ['command.attack' => 'first.png',
+      'command.skill' => 'second.png', 'unknown' => 'second.png']));
     $frame = GraphicalBattleHud::compose($arena, $hud, 'submenu', 0, $root);
-    expect(GraphicalBattleHud::preflight($arena, $root))->toBe([])
+    expect(GraphicalBattleHud::preflight($arena, $root))->toBe(['second.png' => 32 * 16 * 4])
       ->and(array_filter($frame->images, fn($image) => str_starts_with($image->id, 'hud-submenu-icon-')))->toBe([])
       ->and(array_column($frame->textLayers, null, 'id')['hud-submenu-rows']->x)->toBe(180.0);
     file_put_contents($root . '/first.png', "\x89PNG\r\n\x1a\n\0\0\0\rIHDR" . pack('NN', 16, 32));
@@ -484,4 +485,32 @@ it('signals a held alternative with the theme navigation chevron, row sized, sta
     foreach (glob($root . '/*') ?: [] as $path) { unlink($path); }
     rmdir($root);
   }
+});
+
+it('draws item-specific theme artwork and the authored symbol in one aligned battle item list', function () {
+  $root = \Ichiloto\Engine\Tests\Support\TemporaryFixtures::createDirectory('battle-item-icons');
+  \Tests\Support\Rendering\writeTestPng($root . '/Vial.png', 18, 24);
+  $vial = new \Ichiloto\Engine\Entities\Inventory\Items\Item('Remedy', '', '🧪', 5, id: 'item.remedy');
+  $token = new \Ichiloto\Engine\Entities\Inventory\Items\Item('Token', '', '◇', 5, id: 'item.token');
+  $icons = new MenuIconRegistry($root, ['inventory.item.remedy' => 'Vial.png']);
+  $hud = new BattleHudSnapshot(context: new BattleHudListSnapshot('Items', '', [
+    new BattleHudRow(0, 'Remedy x1', true,
+      inventoryIcon: \Ichiloto\Engine\Entities\Inventory\InventoryIcon::fromItem($vial)),
+    new BattleHudRow(1, 'Token x1', false,
+      inventoryIcon: \Ichiloto\Engine\Entities\Inventory\InventoryIcon::fromItem($token)),
+  ], 0, 0, 4, 2, 1, 1));
+  $frame = GraphicalBattleHud::compose(getHudTestLayout($icons), $hud, 'submenu', 0, $root);
+  expect(array_values(array_filter($frame->images, static fn(CanvasImage $image): bool => $image->asset === 'Vial.png')))
+    ->toHaveCount(1)
+    ->and(array_column($frame->textLayers, null, 'id')['hud-submenu-icon-1']->runs[0]->text)->toBe('◇')
+    ->and(array_column($frame->textLayers, null, 'id')['hud-submenu-rows']->x)->toBe(204.0);
+});
+
+it('never cuts an inventory symbol in the middle of a grapheme in the battle grid', function () {
+  $item = new \Ichiloto\Engine\Entities\Inventory\Items\Item('Token', '', "1\u{FE0F}\u{20E3}", 5, id: 'item.token');
+  $row = new BattleHudRow(0, 'Token x1', true,
+    inventoryIcon: \Ichiloto\Engine\Entities\Inventory\InventoryIcon::fromItem($item));
+  $hud = new BattleHudSnapshot(context: new BattleHudListSnapshot('Items', '', [$row], 0, 0, 4, 1, 1, 1));
+  $frame = GraphicalBattleHud::compose(getHudTestLayout(), $hud, 'submenu', 0);
+  expect(array_column($frame->textLayers, null, 'id')['hud-submenu-icon-0']->runs[0]->text)->toBe('◇');
 });
