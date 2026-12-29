@@ -236,29 +236,26 @@ final class MenuCanvas
   /** Reuse the same bounded batching when placing a local menu overlay above an existing canvas. */
   public static function overlay(PresentationCanvas $base, PresentationCanvas $overlay, MenuPresentationCatalog $theme): PresentationCanvas
   {
-    // Images (mirror flags included), indicators (with the images they mark), labels (measurement, clip, opacity
-    // and orientation included) and composites stack through the general composer, above every base layer and
-    // label. The overlay's protection is taken before its background is dropped, as it always was.
-    $stacked = PresentationCanvas::composeOverlay($base, new PresentationCanvas($overlay->width, $overlay->height,
-      $overlay->images, $overlay->indicators, [], $overlay->composites, $overlay->getOverlayProtection(),
-      $overlay->presentationOwners, $overlay->labels, groups: $overlay->groups));
+    // Exclude the local screen fill from painting while keeping its original protection.
+    $textLayers = array_values(array_filter($overlay->textLayers, static fn(CanvasTextLayer $text): bool =>
+      $text->id !== 'menu-background' && !str_starts_with($text->id, 'menu-background-part-')));
     $view = new self($theme, $base->width, $base->height);
-    $offset = 1 + max([0, ...array_column($base->images, 'layer'), ...array_column($base->textLayers, 'layer'),
-      ...array_column($base->indicators, 'layer'), ...array_column($base->composites, 'layer'),
-      ...array_column($base->labels, 'layer'), ...array_column($base->groups, 'layer')]);
-    $view->images = $stacked->images;
-    $view->text = $base->textLayers;
-    foreach ($overlay->textLayers as $text) {
-      // The local builder's whole-screen background is not part of an overlay.
-      if ($text->id === 'menu-background' || str_starts_with($text->id, 'menu-background-part-')) { continue; }
-      $view->text[] = new CanvasTextLayer($text->id, $offset + $text->layer, $text->x, $text->y,
-        $text->grid, $text->runs, $text->clipRect, $text->opacity, $text->glyphEffects);
-    }
-    $view->fills = [];
-    foreach ($view->text as $text) {
+    $canvas = PresentationCanvas::composeLocalOverlay($base, new PresentationCanvas($overlay->width, $overlay->height,
+      $overlay->images, $overlay->indicators, $textLayers, $overlay->composites, $overlay->getOverlayProtection(),
+      $overlay->presentationOwners, $overlay->labels, groups: $overlay->groups), $view->compactOverlayText(...));
+    CanvasImagePreflight::inspectCanvases([$canvas], $theme->assetRoot);
+    return $canvas;
+  }
+
+  /** @param list<CanvasTextLayer> $layers @return list<CanvasTextLayer> */
+  private function compactOverlayText(array $layers): array
+  {
+    $this->text = $layers;
+    $this->fills = [];
+    foreach ($layers as $text) {
       if ($text->opacity !== 1.0 || $text->glyphEffects !== null || count($text->runs) !== $text->grid->rows) { continue; }
       $color = $text->runs[0]->background ?? null;
-      $role = array_search($color, $theme->colors, true);
+      $role = array_search($color, $this->theme->colors, true);
       if ($role === false) { continue; }
       foreach ($text->runs as $row => $run) {
         if ($run->row !== $row || $run->column !== 0 || $run->foreground !== null || $run->background !== $color
@@ -268,17 +265,10 @@ final class MenuCanvas
       if ($clip->x < $text->bounds->x || $clip->y < $text->bounds->y
         || $clip->x + $clip->width > $text->bounds->x + $text->bounds->width
         || $clip->y + $clip->height > $text->bounds->y + $text->bounds->height) { continue; }
-      $view->fills[$text->id] = [$clip, $role, $text->layer];
+      $this->fills[$text->id] = [$clip, $role, $text->layer];
     }
-    $view->compactFills();
-    $view->compactOutlines();
-    $view->compactRules();
-    $view->text = CanvasTextBatch::compact($view->text);
-    $result = $view->finish();
-    $canvas = new PresentationCanvas($base->width, $base->height, $result->images, $stacked->indicators, $result->textLayers,
-      $stacked->composites, $stacked->protectedAreas, $stacked->presentationOwners, $stacked->labels, $stacked->viewportFit, $stacked->groups);
-    CanvasImagePreflight::inspectCanvases([$canvas], $theme->assetRoot);
-    return $canvas;
+    $this->compactTextLayers();
+    return $this->text;
   }
 
   public function portrait(string $actorId, CanvasRectangle $bounds, string $id = 'portrait', float $opacity = 1): void
@@ -560,14 +550,19 @@ final class MenuCanvas
 
   public function finish(): PresentationCanvas
   {
+    $this->compactTextLayers();
+    CanvasImagePreflight::inspect($this->images, $this->theme->assetRoot, $this->composites);
+    return new PresentationCanvas($this->width, $this->height, $this->images, textLayers: $this->text,
+      composites: $this->composites, protectedAreas: $this->protectedAreas);
+  }
+
+  private function compactTextLayers(): void
+  {
     $this->compactFills();
     $this->compactOutlines();
     $this->compactRules();
     $this->text = CanvasTextBatch::compact($this->text);
     if (count($this->text) > StyledPresentationFrame::MAX_TEXT_LAYERS) { throw new RuntimeException('Menu composition exceeds the existing Canvas text-layer budget: ' . count($this->text)); }
-    CanvasImagePreflight::inspect($this->images, $this->theme->assetRoot, $this->composites);
-    return new PresentationCanvas($this->width, $this->height, $this->images, textLayers: $this->text,
-      composites: $this->composites, protectedAreas: $this->protectedAreas);
   }
 
   private function protectText(CanvasTextLayer $layer): void
