@@ -72,8 +72,36 @@ final readonly class PresentationCanvas
       ...array_merge([], ...array_map(fn(CanvasGroup $group) => $group->getOverlayProtection($this->width, $this->height), $this->groups))];
   }
 
+  /** Ordered lists expose their extremes without scanning every drawing.
+   * @return array{int, int}
+   */
+  private function getLayerRange(): array
+  {
+    $first = PHP_INT_MAX;
+    $last = PHP_INT_MIN;
+    foreach ([$this->images, $this->indicators, $this->textLayers, $this->composites, $this->labels, $this->groups] as $list) {
+      if ($list === []) { continue; }
+      $first = min($first, $list[0]->layer);
+      $last = max($last, $list[array_key_last($list)]->layer);
+    }
+    return [$first, $last];
+  }
+
   /** Stack a live screen-space layer without replacing the retained scene underneath. */
   public static function composeOverlay(?self $base, self $overlay, string $idPrefix = ''): self
+  {
+    return self::stackOverlay($base, $overlay, $idPrefix);
+  }
+
+  /** Local layers start above the base as a unit. Their owner batches rows before the layer limit applies.
+   * @param \Closure(list<CanvasTextLayer>): list<CanvasTextLayer> $compactText
+   */
+  public static function composeLocalOverlay(self $base, self $overlay, \Closure $compactText): self
+  {
+    return self::stackOverlay($base, $overlay, '', $compactText);
+  }
+
+  private static function stackOverlay(?self $base, self $overlay, string $idPrefix, ?\Closure $compactLocalText = null): self
   {
     // Each complete layer owns its references before root IDs can meet during composition.
     CanvasIndicatorReferences::assertCanvases($base === null ? [$overlay] : [$base, $overlay]);
@@ -83,9 +111,22 @@ final readonly class PresentationCanvas
       throw new InvalidArgumentException('Canvas overlays must share their logical surface.');
     }
     $overlay = CanvasIndicatorReferences::prefixRootPaths($overlay, $idPrefix);
-    $offset = 1 + max([0, ...array_column($base->images, 'layer'), ...array_column($base->textLayers, 'layer'),
-      ...array_column($base->indicators, 'layer'), ...array_column($base->composites, 'layer'),
-      ...array_column($base->labels, 'layer'), ...array_column($base->groups, 'layer')]);
+    // A camera group can appear and disappear below a retained overlay. Keep the
+    // overlay's layer numbers stable whenever the two ranges are already ordered.
+    $top = $base->getLayerRange()[1];
+    $bottom = $overlay->getLayerRange()[0];
+    $offset = $compactLocalText === null && $bottom > $top ? 0 : max(0, $top) + 1 - min(0, $bottom);
+    if ($offset === 0 && $idPrefix === '') {
+      return new self($base->width, $base->height,
+        [...$base->images, ...$overlay->images], [...$base->indicators, ...$overlay->indicators],
+        CanvasTextBatch::compact([...$base->textLayers, ...$overlay->textLayers]),
+        [...$base->composites, ...$overlay->composites],
+        [...$base->getOverlayProtection(), ...$overlay->getOverlayProtection()],
+        [...$base->presentationOwners, ...$overlay->presentationOwners],
+        [...$base->labels, ...$overlay->labels], $base->viewportFit,
+        [...$base->groups, ...$overlay->groups]);
+    }
+    $compactText = $compactLocalText ?? CanvasTextBatch::compact(...);
     return new self($base->width, $base->height,
       [...$base->images, ...array_map(static fn($image) => new CanvasImage($idPrefix . $image->id, $image->asset,
         $image->destination, $offset + $image->layer, $image->sourceRect, $image->opacity,
@@ -95,7 +136,7 @@ final readonly class PresentationCanvas
         $indicator->imagePath === null ? $idPrefix . $indicator->imageId : $indicator->imageId,
         $indicator->kind, $indicator->bounds, $indicator->strokeWidth, $indicator->color,
         $offset + $indicator->layer, $indicator->imagePath), $overlay->indicators)],
-      CanvasTextBatch::compact([...$base->textLayers, ...array_map(static fn($text) => new CanvasTextLayer($idPrefix . $text->id, $offset + $text->layer,
+      $compactText([...$base->textLayers, ...array_map(static fn($text) => new CanvasTextLayer($idPrefix . $text->id, $offset + $text->layer,
         $text->x, $text->y, $text->grid, $text->runs, $text->clipRect, $text->opacity, $text->glyphEffects), $overlay->textLayers)]),
       [...$base->composites, ...array_map(static fn($composite) => new CanvasComposite($idPrefix . $composite->id,
         $composite->width, $composite->height, $composite->destination, $composite->operations,

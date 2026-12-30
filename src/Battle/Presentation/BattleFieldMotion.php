@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Ichiloto\Engine\Battle\Presentation;
 
 use Ichiloto\Engine\Core\Vector2;
-use Ichiloto\Engine\Animations\Timelines\EffectPresentation;
+use Ichiloto\Engine\Animations\Timelines\{EffectPresentation, EffectTrackType};
 
 /** A command-owned drawing transform; UI, battle geometry and results keep their own state. */
 final class BattleFieldMotion
@@ -25,8 +25,8 @@ final class BattleFieldMotion
   {
     if ($reducedMotion || $playback->plan->resultsOnly) { return []; }
     $candidates = [];
-    foreach ($playback->session->timeline->playbackSegments as $segment) {
-      if ($segment['layer'] !== 'field-motion' || !EffectPresentation::GRAPHICAL->acceptsSegment($segment)) { continue; }
+    foreach ($playback->session->getLayerSegments(EffectTrackType::FIELD_MOTION) as $segment) {
+      if (!EffectPresentation::GRAPHICAL->acceptsSegment($segment)) { continue; }
       foreach ($segment['drawCommands'] as $command) {
         if (!($command['visible'] ?? true) || ($command['payload']['scale'] ?? 1.0) === 1.0) { continue; }
         for ($frame = $segment['startFrame']; $frame <= $segment['endFrame']; $frame++) {

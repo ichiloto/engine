@@ -9,6 +9,7 @@ use Ichiloto\Engine\Progression\WorldAbilityCatalog;
 use Ichiloto\Engine\Core\SystemData;
 use Ichiloto\Engine\Scenes\Battle\BattleConfig;
 use Ichiloto\Engine\Battle\EncounterAdvantage;
+use Ichiloto\Engine\Battle\Presentation\BattlePresentationCatalog;
 use Ichiloto\Engine\Entities\Character;
 use Ichiloto\Engine\Entities\Inventory\Equipment;
 use Ichiloto\Engine\Entities\Inventory\Inventory;
@@ -17,6 +18,7 @@ use Ichiloto\Engine\Entities\Skills\SkillCatalog;
 use Ichiloto\Engine\Entities\States\StateRegistry;
 use Ichiloto\Engine\Cutscenes\Summons\SummonCutsceneLibrary;
 use Ichiloto\Engine\Progression\ExperienceAwarder;
+use Ichiloto\Engine\Rendering\Tilesets\TerrainKind;
 use Ichiloto\Engine\Util\Stores\ActorStore;
 use Ichiloto\Engine\Util\Stores\ItemStore;
 use InvalidArgumentException;
@@ -39,7 +41,7 @@ final readonly class BattleTestSetup
   /** At most this many different items, as many as a party's inventory holds. */
   public const int MAX_ITEMS = Inventory::DEFAULT_CAPACITY;
   /** The keys project data writes a setup with ({@see fromArray()}), for every reader that embeds one. */
-  public const array KEYS = ['members', 'arena', 'battleSize', 'inventory', 'firstStrike'];
+  public const array KEYS = ['members', 'arena', 'terrain', 'battleSize', 'inventory', 'firstStrike'];
 
   public ?int $configuredBattleSize;
   public int $battleSize;
@@ -50,9 +52,10 @@ final readonly class BattleTestSetup
    *   Graphical presentation only: it changes nothing a fight does.
    * @param int|null $battleSize The selected frontline size; null to inherit the project size when resolved.
    * @param list<BattleTestItem>|null $inventory The party's items, each once; null for the default stock.
+   * @param string|null $terrain The encounter terrain used to select the arena variant.
    */
   public function __construct(public array $members, public ?string $arena = null, ?int $battleSize = null,
-    public ?array $inventory = null, public ?EncounterAdvantage $firstStrike = null)
+    public ?array $inventory = null, public ?EncounterAdvantage $firstStrike = null, public ?string $terrain = null)
   {
     if ($members === [] || count($members) > self::MAX_MEMBERS || !array_is_list($members)) {
       throw new InvalidArgumentException(sprintf('A battle test party has 1 to %d members.', self::MAX_MEMBERS));
@@ -60,6 +63,7 @@ final readonly class BattleTestSetup
     if ($inventory !== null) {
       BattleTestItem::requireUnique($inventory);
     }
+    self::validateTerrain($terrain);
     $this->configuredBattleSize = self::validateConfiguredBattleSize($battleSize);
     $this->battleSize = $battleSize ?? Party::BATTLE_SIZE;
   }
@@ -72,6 +76,14 @@ final readonly class BattleTestSetup
     }
 
     return $size;
+  }
+
+  public static function validateTerrain(mixed $terrain): ?string
+  {
+    if ($terrain !== null && (!is_string($terrain) || preg_match(TerrainKind::ENCOUNTER_PATTERN, $terrain) !== 1)) {
+      throw new InvalidArgumentException('A battle test setup\'s terrain is an encounter terrain id.');
+    }
+    return $terrain;
   }
 
   /**
@@ -113,7 +125,7 @@ final readonly class BattleTestSetup
   /**
    * A setup as project data writes one: `members`, a list of
    * {@see BattleTestMember::fromArray()} entries, and optionally `arena`,
-   * `battleSize` and `inventory`, a list of {@see BattleTestItem::fromArray()}
+   * `terrain`, `battleSize` and `inventory`, a list of {@see BattleTestItem::fromArray()}
    * entries. Anything else is refused, never ignored.
    *
    * @param array<string, mixed> $data
@@ -137,7 +149,8 @@ final readonly class BattleTestSetup
 
     return new self(array_map(BattleTestMember::fromArray(...), $members), $arena,
       self::validateConfiguredBattleSize($data['battleSize'] ?? null), $inventory,
-      array_key_exists('firstStrike', $data) ? EncounterAdvantage::fromSetting($data['firstStrike']) : null);
+      array_key_exists('firstStrike', $data) ? EncounterAdvantage::fromSetting($data['firstStrike']) : null,
+      self::validateTerrain($data['terrain'] ?? null));
   }
 
   /**
@@ -152,6 +165,7 @@ final readonly class BattleTestSetup
       ...($this->firstStrike === null ? [] : ['firstStrike' => $this->firstStrike->value]),
       'members' => array_map(static fn(BattleTestMember $member): array => $member->toArray(), $this->members),
       ...($this->arena === null ? [] : ['arena' => $this->arena]),
+      ...($this->terrain === null ? [] : ['terrain' => $this->terrain]),
       ...($this->inventory === null ? [] : ['inventory' => array_map(static fn(BattleTestItem $item): array => $item->toArray(), $this->inventory)]),
     ];
   }
@@ -298,7 +312,7 @@ final readonly class BattleTestSetup
         array_splice($members, $index, 1);
       }
 
-      return new self($members, $this->arena, $this->configuredBattleSize, $this->inventory, $this->firstStrike);
+      return new self($members, $this->arena, $this->configuredBattleSize, $this->inventory, $this->firstStrike, $this->terrain);
     }
     if ($index >= count($members)) {
       $members[] = $member;
@@ -306,24 +320,32 @@ final readonly class BattleTestSetup
       $members[$index] = $member;
     }
 
-    return new self(array_slice($members, 0, self::MAX_MEMBERS), $this->arena, $this->configuredBattleSize, $this->inventory, $this->firstStrike);
+    return new self(array_slice($members, 0, self::MAX_MEMBERS), $this->arena, $this->configuredBattleSize,
+      $this->inventory, $this->firstStrike, $this->terrain);
   }
 
   public function withBattleSize(int $size): self
   {
-    return new self($this->members, $this->arena, $size, $this->inventory, $this->firstStrike);
+    return new self($this->members, $this->arena, $size, $this->inventory, $this->firstStrike, $this->terrain);
   }
 
   /** The setup fighting in an arena of the battle presentation, by key; null for its default. */
   public function withArena(?string $arena): self
   {
-    return new self($this->members, $arena === null || trim($arena) === '' ? null : $arena, $this->configuredBattleSize, $this->inventory, $this->firstStrike);
+    return new self($this->members, $arena === null || trim($arena) === '' ? null : $arena, $this->configuredBattleSize,
+      $this->inventory, $this->firstStrike, $this->terrain);
+  }
+
+  /** Selects the encounter terrain, or clears the selection with null. */
+  public function withTerrain(?string $terrain): self
+  {
+    return new self($this->members, $this->arena, $this->configuredBattleSize, $this->inventory, $this->firstStrike, $terrain);
   }
 
   /** @param list<BattleTestItem>|null $inventory The party's items; null for the default stock. */
   public function withInventory(?array $inventory): self
   {
-    return new self($this->members, $this->arena, $this->configuredBattleSize, $inventory, $this->firstStrike);
+    return new self($this->members, $this->arena, $this->configuredBattleSize, $inventory, $this->firstStrike, $this->terrain);
   }
 
   /**
@@ -371,12 +393,12 @@ final readonly class BattleTestSetup
 
   public function withFirstStrike(?EncounterAdvantage $opening): self
   {
-    return new self($this->members, $this->arena, $this->configuredBattleSize, $this->inventory, $opening);
+    return new self($this->members, $this->arena, $this->configuredBattleSize, $this->inventory, $opening, $this->terrain);
   }
 
   /**
-   * The settings a fight from this setup passes its battle: the arena, when
-   * one is chosen, and a fresh world state holding the members' story
+   * The settings a fight from this setup passes its battle: the arena and
+   * encounter terrain, and a fresh world state holding the members' story
    * facts, when any are set ({@see createWorldState()}).
    *
    * @return array<string, mixed>
@@ -385,7 +407,8 @@ final readonly class BattleTestSetup
   {
     $world = $this->createWorldState($worldAbilities);
 
-    return [...($this->arena === null ? [] : ['battleArena' => $this->arena]),
+    return [...($this->arena === null ? [] : [BattlePresentationCatalog::ARENA_SETTING => $this->arena]),
+      ...($this->terrain === null ? [] : [BattlePresentationCatalog::TERRAIN_SETTING => $this->terrain]),
       ...($this->firstStrike === null ? [] : ['firstStrike' => $this->firstStrike->value]),
       ...($world === null ? [] : [BattleConfig::TEST_WORLD_STATE => $world])];
   }

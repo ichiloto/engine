@@ -164,7 +164,7 @@ it('shares slot-owned depth across runtime, previews and every role regardless o
       $roles[$role->value] = match ($role) {
         \Ichiloto\Engine\Battle\Presentation\BattlePoseRole::IDLE => $this->poses->roles['idle'],
         \Ichiloto\Engine\Battle\Presentation\BattlePoseRole::KNOCKOUT => new BattlerPose('lying.png', pivotY: .75, scaleSpan: 1.875),
-        default => new BattlerPose('wide.png', pivotX: .6, pivotY: .9),
+        default => new BattlerPose('wide.png', loop: !$role->isStepPose(), pivotX: .6, pivotY: .9),
       };
     }
     $set = new BattlePoseSet($roles);

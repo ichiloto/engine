@@ -229,10 +229,17 @@ picture and its resource decision share one boundary.
 
 Actual impact/result paths commit outcomes before collecting newly known return
 roles and result effects. Inspection samples neither dispatch cues nor resolve
-combat. Warm large updates keep their existing elapsed-time behavior. Pause uses
-its owned frozen frame; cancellation, completion and disposal release the
-command window. Terminal and unsubscribed hosts retain their existing paths;
-return-only preparation keeps its finite legacy deadline.
+combat. Ordinary commands with ready artwork advance by the elapsed time.
+For a staged graphical command, a long update can cross an entire drawing.
+In that case the runner stops on the drawing's last visible tick and carries
+the remaining active time into the next update. Each visible image key gets
+a turn on the command clock. A sustained update rate below the drawing rate
+can lengthen the sequence. Reduced motion uses its selected holds. The first
+return to the arena starts at the opening tick of the restored scene.
+
+Pause keeps its frozen frame. Cancellation, completion and disposal release
+the command window. Terminal and unsubscribed hosts retain their existing
+paths. Return-only preparation keeps its finite legacy deadline.
 
 Battle entry has a separate readiness policy. Before the scene becomes drawable,
 `BattleScene` declares the arena, all participant and reserve role resources,

@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Ichiloto\Engine\Battle\Presentation;
 
-use Ichiloto\Engine\Animations\Timelines\EffectHorizontalFacing;
+use Ichiloto\Engine\Animations\Timelines\{EffectFlightRoute, EffectHorizontalFacing};
 use Ichiloto\Engine\IO\Console\NormalizedRow;
 use Ichiloto\Engine\IO\Console\TerminalText;
 
@@ -19,6 +19,9 @@ final class TerminalBattleGlyphLane
     $sign = $recipient === null ? $snapshot->getDirectionSign() : $snapshot->getGroundDirectionSign($recipient);
     $target = $recipient === null ? $snapshot->getEndpoint() : $snapshot->getTargetGround($recipient);
     $start = $recipient === null ? $snapshot->caster : $snapshot->casterGround;
+    if (($payload['route'] ?? null) === EffectFlightRoute::HORIZONTAL_EXIT->value) {
+      $target = ['x' => $sign < 0 ? $left : $left + $width - 1, 'y' => $start['y']];
+    }
     $spanX = $target['x'] - $start['x'];
     $spanY = $target['y'] - $start['y'];
     $tipX = (int)round($start['x'] + $spanX * $reach);

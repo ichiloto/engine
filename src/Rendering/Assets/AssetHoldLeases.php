@@ -208,27 +208,43 @@ final class AssetHoldLeases
   /** Resource results are delivered in wire order before ordinary ACK progress is coalesced. */
   public function applyFeedback(AssetHoldFeedback $feedback): void
   {
-    if ($this->supported !== true) { throw new LogicException('Asset feedback requires a subscribed live session.'); }
-    $desired = [];
-    foreach ($this->getDesiredRequests() as $request) { $desired[$request->id] = $request; }
-    $next = $this->statuses;
-    foreach ($feedback->statuses as $incoming) {
-      if (($desired[$incoming->id]->revision ?? null) !== $incoming->revision) { continue; }
-      $before = $next[$incoming->id] ?? null;
-      if ($before !== null && $incoming->attempt < $before->attempt) { continue; }
-      if ($before !== null && $incoming->attempt === $before->attempt) {
-        if ($before == $incoming || $before->state === AssetHoldState::ENDED) { continue; }
-        // A delayed pending snapshot cannot undo a completed asynchronous result.
-        if ($incoming->state === AssetHoldState::PENDING && $before->state !== AssetHoldState::PENDING) { continue; }
-        if ($before->state === AssetHoldState::REFUSED || $before->state === $incoming->state
-          || ($before->state === AssetHoldState::HELD && $incoming->state !== AssetHoldState::ENDED)) {
-          throw new LogicException('Contradictory asset hold transition for one request attempt.');
-        }
-      }
-      $next[$incoming->id] = $incoming;
+    $this->applyFeedbackBatch([$feedback]);
+  }
+
+  /** Apply one transport batch in wire order against a single snapshot of live leases.
+   * @param list<AssetHoldFeedback> $feedbacks
+   */
+  public function applyFeedbackBatch(array $feedbacks, ?bool $startSession = null): void
+  {
+    if ($feedbacks === []) {
+      if ($startSession !== null) { $this->startSession($startSession); }
+      return;
     }
+    if (($startSession ?? $this->supported) !== true) {
+      throw new LogicException('Asset feedback requires a subscribed live session.');
+    }
+    $desired = $this->collectRequests();
+    $next = $startSession === null ? array_intersect_key($this->statuses, $desired) : [];
+    foreach ($feedbacks as $feedback) {
+      foreach ($feedback->statuses as $incoming) {
+        if (($desired[$incoming->id]->revision ?? null) !== $incoming->revision) { continue; }
+        $before = $next[$incoming->id] ?? null;
+        if ($before !== null && $incoming->attempt < $before->attempt) { continue; }
+        if ($before !== null && $incoming->attempt === $before->attempt) {
+          if ($before == $incoming || $before->state === AssetHoldState::ENDED) { continue; }
+          // A delayed pending snapshot cannot undo a completed asynchronous result.
+          if ($incoming->state === AssetHoldState::PENDING && $before->state !== AssetHoldState::PENDING) { continue; }
+          if ($before->state === AssetHoldState::REFUSED || $before->state === $incoming->state
+            || ($before->state === AssetHoldState::HELD && $incoming->state !== AssetHoldState::ENDED)) {
+            throw new LogicException('Contradictory asset hold transition for one request attempt.');
+          }
+        }
+        $next[$incoming->id] = $incoming;
+      }
+    }
+    $this->supported = true;
     $this->statuses = $next;
-    $this->capacity = $feedback->capacity;
+    $this->capacity = $feedbacks[array_key_last($feedbacks)]->capacity;
   }
 
   /** Validate a complete incoming batch before the client commits queues or resource state.
@@ -236,9 +252,7 @@ final class AssetHoldLeases
    */
   public function assertFeedbacks(array $feedbacks, ?bool $startSession = null): void
   {
-    $trial = clone $this;
-    if ($startSession !== null) { $trial->startSession($startSession); }
-    foreach ($feedbacks as $feedback) { $trial->applyFeedback($feedback); }
+    (clone $this)->applyFeedbackBatch($feedbacks, $startSession);
   }
 
   private static function assertRevisionCapacity(int $count): void

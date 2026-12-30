@@ -1,5 +1,6 @@
 <?php
 
+use Ichiloto\Engine\Animations\ActionMovement;
 use Ichiloto\Engine\Animations\Animation;
 use Ichiloto\Engine\Animations\AnimationLibrary;
 use Ichiloto\Engine\Animations\Timelines\CompiledEffectTimeline;
@@ -139,7 +140,7 @@ it('removes dormant crisis and enemy-pattern effects from entry and prepares the
     ->and($crisis->isActive($actor))->toBeFalse()->and($actor->stats->currentHp)->toBe(100);
 });
 
-it('declares configured condition and interception images before their states are active', function () {
+it('keeps authored condition validation separate from the active looping artwork', function () {
   $root = createTestDirectory('effect-condition-declarations');
   \Tests\Support\Rendering\writeTestPng($root . '/condition.png', 8, 8);
   foreach (['loop' => 'loop', 'contact' => 'once'] as $id => $playback) {
@@ -150,6 +151,12 @@ it('declares configured condition and interception images before their states ar
   }
   $effects = new \Ichiloto\Engine\Battle\Presentation\BattleConditionEffects(new EffectTimelineLibrary($root),
     ['states' => ['future-state' => 'loop'], 'interceptions' => ['future-block' => 'contact']]);
+  $battler = new Character('Synthetic', 1, new Stats(currentHp: 100, totalHp: 100));
+  expect($effects->hasInterceptionBindings())->toBeTrue()->and($effects->getActiveLoopIds([$battler]))->toBe([]);
+  $battler->addState(new \Ichiloto\Engine\Entities\States\State('future-state', 'Synthetic', 'S', durationTurns: 1));
+  expect($effects->getActiveLoopIds([$battler]))->toBe(['loop']);
+  $battler->tickStates();
+  expect($effects->getActiveLoopIds([$battler]))->toBe([]);
   expect(array_map(static fn($t) => $t->sourceId, $effects->getDeclaredTimelines()))->toBe(['loop', 'contact']);
   foreach ($effects->getDeclaredTimelines() as $timeline) {
     expect(array_values(BattleEffectResources::collectTimelineResources($timeline, $root))[0]->asset)->toBe('condition.png');
@@ -157,7 +164,7 @@ it('declares configured condition and interception images before their states ar
 });
 
 
-it('prefetches a selected linked summon from its owning asset root without loading unrelated summons or spending MP', function () {
+it('prefetches a selected linked summon from its owning asset root without loading unrelated summons or spending MP', function (bool $actionOwned) {
   $root = createTestDirectory('selected-linked-summon');
   $directory = $root . '/Cutscenes/Summons/selected'; mkdir($directory, 0700, true);
   \Tests\Support\Rendering\writeTestPng($root . '/selected.png', 16, 8);
@@ -172,13 +179,19 @@ it('prefetches a selected linked summon from its owning asset root without loadi
   file_put_contents($other . '/unselected.timeline.php', '<?php return ' . var_export($data, true) . ';');
   $actor = new Character('Caller', 1, new Stats(currentHp: 100, currentMp: 10, totalMp: 10));
   $library = new \Ichiloto\Engine\Cutscenes\Summons\SummonCutsceneLibrary($root . '/Cutscenes/Summons', cacheForBattle: true, assetRoot: $root);
-  $effects = new BattleEffectResources(AnimationLibrary::createFromAnimations([]), new EffectTimelineLibrary($root), $library);
-  $action = new \Ichiloto\Engine\Battle\Actions\SkillBattleAction(new \Ichiloto\Engine\Entities\Skills\SpecialSkill('Call', '', '', 2, 0));
+  $animation = new Animation(99, 'Alternate ordinary cast', movement: ActionMovement::STATIONARY);
+  $projectLibrary = $actionOwned
+    ? new \Ichiloto\Engine\Cutscenes\Summons\SummonCutsceneLibrary($root . '/empty', assetRoot: $root) : $library;
+  $effects = new BattleEffectResources(AnimationLibrary::createFromAnimations([$animation]), new EffectTimelineLibrary($root), $projectLibrary);
+  $action = new \Ichiloto\Engine\Battle\Actions\SkillBattleAction(
+    new \Ichiloto\Engine\Entities\Skills\SpecialSkill('Call', '', '', 2, 0, animationId: 99));
+  if ($actionOwned) { $action->bindSummonLibrary($library); }
+  expect($effects->getActionAnimationForPreparation($actor, $action))->toBeNull();
   $resources = array_values($effects->collectActionResources($actor, $action));
   expect(array_column($resources, 'asset'))->toBe(['selected.png', 'selected.png'])
     ->and(array_map(static fn($r) => $r->sourceRect->x, $resources))->toBe([0, 8])
     ->and($actor->stats->currentHp)->toBe(100)->and($actor->stats->currentMp)->toBe(10);
-});
+})->with([false, true]);
 
 
 it('collects only the sampled command picture while preserving authored clocks, reduced motion and cue ownership', function () {

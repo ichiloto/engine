@@ -35,6 +35,8 @@ class BattleConfig implements SceneConfigurationInterface
   private bool $hasEvaluatedEntryRules = false;
   private ?BattlePartyRoster $roster = null;
   private ?\Ichiloto\Engine\Battle\Formation\BattleFormation $formationOwner = null;
+  /** @var array{list<\Ichiloto\Engine\Entities\Interfaces\CharacterInterface>, list<\Ichiloto\Engine\Entities\Interfaces\CharacterInterface>}|null */
+  private ?array $formationLineup = null;
   public \Ichiloto\Engine\Battle\Formation\BattleFormation $formation {
     get => $this->getFormation();
   }
@@ -43,13 +45,19 @@ class BattleConfig implements SceneConfigurationInterface
   {
     $party = $this->partyRoster->battlers;
     $troop = $this->troop->members->toArray();
+    $lineup = [$party, $troop];
+    if ($this->formationOwner !== null && $this->formationLineup === $lineup) {
+      return $this->formationOwner;
+    }
     $partyPositions = $this->readPartyPositions($party);
     $troopPositions = array_map($this->troop->getBattlePosition(...), $troop);
     if ($this->formationOwner === null) {
-      return $this->formationOwner = new \Ichiloto\Engine\Battle\Formation\BattleFormation($party, $troop, $partyPositions, $troopPositions);
+      $this->formationOwner = new \Ichiloto\Engine\Battle\Formation\BattleFormation($party, $troop, $partyPositions, $troopPositions);
+    } else {
+      $this->formationOwner->synchronizeSide('party', $party, $partyPositions);
+      $this->formationOwner->synchronizeSide('troop', $troop, $troopPositions);
     }
-    $this->formationOwner->synchronizeSide('party', $party, $partyPositions);
-    $this->formationOwner->synchronizeSide('troop', $troop, $troopPositions);
+    $this->formationLineup = $lineup;
     return $this->formationOwner;
   }
 
@@ -306,6 +314,7 @@ class BattleConfig implements SceneConfigurationInterface
     $this->roster = null;
     $this->reactionOwner = null;
     $this->formationOwner = null;
+    $this->formationLineup = null;
     $this->validateFormation();
   }
 }

@@ -53,6 +53,9 @@ final class CinematicStageSession
     $this->timing = EffectPlaybackTiming::createForDuration($timeline, $durationSeconds);
     $this->stage = CinematicStage::fromArray($timeline->defaults['stage'], $this->timing->totalFrames,
       intval($timeline->defaults['restFrame'] ?? 0));
+    if ($this->stage->requiresBattleArena()) {
+      throw new InvalidArgumentException('Cinematic arena backdrops and lighting require a battle stage.');
+    }
   }
 
   public function advanceTo(float $elapsedSeconds): void

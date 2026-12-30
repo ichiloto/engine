@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Ichiloto\Engine\Rendering\Sprites;
 
+use Ichiloto\Engine\Core\Vector2;
 use Ichiloto\Engine\Rendering\Presentation\Canvas\CanvasImage;
 use Ichiloto\Engine\Rendering\Presentation\Canvas\CanvasRectangle;
 use RuntimeException;
@@ -27,7 +28,7 @@ final class PngAssetBounds
   private const float JOIN_GAP = .02;
   /** The longest piece a ground contact is returned in, as a share of the art's height. */
   private const float PIECE = .08;
-  /** @var array<string, array{version: string, pixels: ?array, edge: array<int, int>}> */
+  /** @var array<string, array{version: string, pixels: ?array, edge: array<int, int>, solidRows?: list<array{int, int, int}>}> */
   private static array $cache = [];
   private static ?PngAssetFactsCache $factsCache = null;
   private static bool $factsCacheResolved = false;
@@ -56,11 +57,13 @@ final class PngAssetBounds
   /** Check current revisions without decoding a missing crop or writing generated data.
    * @param list<CanvasImage> $images
    */
-  public static function hasCurrentFacts(string $root, array $images, bool $memoryOnly = false): bool
+  public static function hasCurrentFacts(string $root, array $images, bool $memoryOnly = false,
+    bool $withSolidRows = false): bool
   {
-    return PngAssetPreflight::runWithSnapshot(static function () use ($root, $images, $memoryOnly): bool {
+    return PngAssetPreflight::runWithSnapshot(static function () use ($root, $images, $memoryOnly, $withSolidRows): bool {
       foreach ($images as $image) {
-        if (self::readInSnapshot($root, $image, allowGeneration: false, allowStoreRead: !$memoryOnly) === null) {
+        if (self::readInSnapshot($root, $image, allowGeneration: false, allowStoreRead: !$memoryOnly,
+          withSolidRows: $withSolidRows) === null) {
           return false;
         }
       }
@@ -73,15 +76,16 @@ final class PngAssetBounds
    * The returned index is the next crop; null reports a missing current revision.
    * @param list<CanvasImage> $images
    */
-  public static function hydrateCurrentFacts(string $root, array $images, int $from, int $deadline): ?int
+  public static function hydrateCurrentFacts(string $root, array $images, int $from, int $deadline,
+    bool $withSolidRows = false): ?int
   {
-    return PngAssetPreflight::runWithSnapshot(static function () use ($root, $images, $from, $deadline): ?int {
+    return PngAssetPreflight::runWithSnapshot(static function () use ($root, $images, $from, $deadline, $withSolidRows): ?int {
       $end = count($images);
       if ($from < 0 || $from > $end) {
         throw new \InvalidArgumentException('Sprite facts hydration offset must be within the crop list.');
       }
       for ($index = $from; $index < $end; $index++) {
-        if (self::readInSnapshot($root, $images[$index], allowGeneration: false) === null) { return null; }
+        if (self::readInSnapshot($root, $images[$index], allowGeneration: false, withSolidRows: $withSolidRows) === null) { return null; }
         if (hrtime(true) >= $deadline) { return $index + 1; }
       }
       return $end;
@@ -109,8 +113,26 @@ final class PngAssetBounds
    */
   public static function getVisibleBoundsForImages(string $root, array $images): array
   {
+    return self::inspectImages($root, $images, false);
+  }
+
+  /**
+   * Inclusive canvas-pixel spans of solid source art. Flips and clips follow the canvas image.
+   * A supplied origin shifts the sampling grid before rasterizing, including fractional anchors.
+   * Empty and faint rows have no span. Display fades can hide pixels inside the conservative span.
+   *
+   * @param list<CanvasImage> $images
+   * @return list<array{rows: array<int, array{int, int}>, diagnostic: ?string}>
+   */
+  public static function getSolidRowsForImages(string $root, array $images, ?Vector2 $origin = null): array
+  {
+    return self::inspectImages($root, $images, true, $origin);
+  }
+
+  private static function inspectImages(string $root, array $images, bool $withSolidRows, ?Vector2 $origin = null): array
+  {
     if ($images === []) { return []; }
-    $scan = static fn(): array => PngAssetPreflight::runWithSnapshot(static function () use ($root, $images): array {
+    $scan = static fn(): array => PngAssetPreflight::runWithSnapshot(static function () use ($root, $images, $withSolidRows, $origin): array {
       $groups = [];
       foreach ($images as $index => $image) { $groups[$image->asset][$index] = $image; }
       $results = [];
@@ -119,10 +141,12 @@ final class PngAssetBounds
         try {
           foreach ($group as $index => $image) {
             try {
-              [$size, $facts] = self::readInSnapshot($root, $image, $decoded);
-              $results[$index] = self::projectVisibleBounds($image, $size, $facts);
+              [$size, $facts] = self::readInSnapshot($root, $image, $decoded, withSolidRows: $withSolidRows);
+              $results[$index] = $withSolidRows
+                ? ['rows' => self::projectSolidRows($image, $size, $facts['solidRows'], $origin), 'diagnostic' => null]
+                : self::projectVisibleBounds($image, $size, $facts);
             } catch (RuntimeException $error) {
-              $results[$index] = ['bounds' => null, 'diagnostic' => $error->getMessage()];
+              $results[$index] = [...($withSolidRows ? ['rows' => []] : ['bounds' => null]), 'diagnostic' => $error->getMessage()];
             }
           }
         } finally { unset($decoded); }
@@ -132,6 +156,35 @@ final class PngAssetBounds
     });
     $cache = self::getFactsCache();
     return $cache === null ? $scan() : $cache->runBatch($scan);
+  }
+
+  /** @return array<int, array{int, int}> */
+  private static function projectSolidRows(CanvasImage $image, array $size, array $sourceRows, ?Vector2 $origin): array
+  {
+    if ($image->rotation) {
+      throw new RuntimeException('Solid-row inspection requires an axis-aligned sprite.');
+    }
+    if ($image->opacity === 0.0) { return []; }
+    $rows = [];
+    $originX = $origin?->x ?? 0;
+    $originY = $origin?->y ?? 0;
+    foreach ($sourceRows as [$row, $from, $until]) {
+      [$left, $top, $right, $bottom] = $image->projectSourceBounds($size['width'], $size['height'], $from, $row, $until - $from, 1);
+      if ($image->clipRect !== null) {
+        $left = max($left, $image->clipRect->x);
+        $top = max($top, $image->clipRect->y);
+        $right = min($right, $image->clipRect->x + $image->clipRect->width);
+        $bottom = min($bottom, $image->clipRect->y + $image->clipRect->height);
+      }
+      $first = (int)ceil($left - $originX - .5);
+      $last = (int)ceil($right - $originX - .5) - 1;
+      if ($first > $last) { continue; }
+      for ($y = (int)ceil($top - $originY - .5), $end = (int)ceil($bottom - $originY - .5); $y < $end; $y++) {
+        $rows[$y] = [$first, $last];
+      }
+    }
+    ksort($rows);
+    return $rows;
   }
 
   /** @return array{bounds: ?CanvasRectangle, diagnostic: ?string} */
@@ -233,18 +286,23 @@ final class PngAssetBounds
 
   /**
    * The current file's facts for a crop, read once per content revision.
-   * @return array{0: array{width: int, height: int}, 1: array{version: string, pixels: ?array, edge: array<int, int>}}|null
+   * @return array{0: array{width: int, height: int}, 1: array{version: string, pixels: ?array, edge: array<int, int>, solidRows?: list<array{int, int, int}>}}|null
    */
   private static function readInSnapshot(string $root, CanvasImage $image, ?GdImage &$decoded = null,
-    bool $allowGeneration = true, bool $allowStoreRead = true): ?array
+    bool $allowGeneration = true, bool $allowStoreRead = true, bool $withSolidRows = false): ?array
   {
     $size = PngAssetPreflight::inspect($root, $image->asset, $image->sourceRect);
     ['path' => $path, 'revision' => $version] = PngAssetPreflight::getContentIdentity($root, $image->asset);
     $crop = $image->sourceRect;
-    $key = $path . ':' . serialize($crop);
+    $baseKey = $path . ':' . serialize($crop);
+    $rowKey = $baseKey . ':solid-rows';
+    if (!$withSolidRows && (self::$cache[$rowKey]['version'] ?? null) === $version) {
+      return [$size, self::$cache[$rowKey]];
+    }
+    $key = $withSolidRows ? $rowKey : $baseKey;
     if (!isset(self::$cache[$key]) || self::$cache[$key]['version'] !== $version) {
       $store = $allowStoreRead ? self::getFactsCache() : null;
-      $stored = $store?->find($path, $version, $crop, $size['width'], $size['height']);
+      $stored = $store?->find($path, $version, $crop, $size['width'], $size['height'], $withSolidRows);
       if ($stored === null && !$allowGeneration) { return null; }
       if (count(self::$cache) >= self::MAX_CACHE_ENTRIES) { array_shift(self::$cache); }
       if ($stored !== null) {
@@ -275,14 +333,33 @@ final class PngAssetBounds
       try {
         $pixels = self::findVisiblePixels($decoded, $x, $y, $width, $height);
         $edge = $pixels === null ? [] : self::findLowerEdge($decoded, $x, $y, $pixels);
+        $rows = !$withSolidRows || $pixels === null ? [] : self::findSolidRows($decoded, $x, $y, $pixels);
       } finally {
         LatencyTrace::endSpan('png.bounds.scan', $span, ['asset' => $image->asset,
           'source' => [$x, $y, $width, $height]]);
       }
-      self::$cache[$key] = ['version' => $version, 'pixels' => $pixels, 'edge' => $edge];
+      self::$cache[$key] = ['version' => $version, 'pixels' => $pixels, 'edge' => $edge,
+        ...($withSolidRows ? ['solidRows' => $rows] : [])];
       $store?->store($path, $version, $crop, $width, $height, self::$cache[$key]);
     }
     return [$size, self::$cache[$key]];
+  }
+
+  /** @return list<array{int, int, int}> Crop-relative row, inclusive left and exclusive right. */
+  private static function findSolidRows(GdImage $image, int $x, int $y, array $pixels): array
+  {
+    [$left, $top, $width, $height] = $pixels;
+    $solid = (127 - self::SOLID + 1) << 24;
+    $rows = [];
+    for ($row = $top; $row < $top + $height; $row++) {
+      $from = $left;
+      $to = $left + $width - 1;
+      while ($from <= $to && imagecolorat($image, $x + $from, $y + $row) >= $solid) { $from++; }
+      if ($from > $to) { continue; }
+      while (imagecolorat($image, $x + $to, $y + $row) >= $solid) { $to--; }
+      $rows[] = [$row, $from, $to + 1];
+    }
+    return $rows;
   }
 
   /**

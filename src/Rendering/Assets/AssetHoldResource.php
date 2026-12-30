@@ -11,6 +11,8 @@ use InvalidArgumentException;
 /** Pixel preparation shared by owner leases, frozen-frame handoffs and renderer admission. */
 final readonly class AssetHoldResource
 {
+  private string $key;
+
   public function __construct(public string $asset, public ?SpriteSourceRect $sourceRect = null,
     public AssetHoldBase $base = new AssetHoldBase(), public ?AssetHoldDrawSize $drawSize = null,
     public ?AssetHoldCanvas $canvas = null)
@@ -22,6 +24,8 @@ final readonly class AssetHoldResource
     if ($drawSize !== null && $canvas === null) {
       AssetHoldValidation::reject(AssetHoldRejection::INVALID_CANVAS, 'A display-size copy requires its logical canvas context.');
     }
+    // Leases and prefetch windows index the same immutable descriptor many times.
+    $this->key = hash('sha256', serialize($this->toArray()));
   }
 
   public static function fromArray(array $value): self
@@ -57,10 +61,10 @@ final readonly class AssetHoldResource
       ...($this->base->isIdentity ? [] : ['base' => $this->base->toArray()]),
       ...($this->drawSize === null ? [] : ['drawSize' => $this->drawSize->toArray(), 'canvas' => $this->canvas->toArray()])];
   }
-  /** Shared descriptor identity for preparation collection; never artwork bytes or a gameplay identity. */
+
+  /** Shared preparation identity. File contents are checked separately. */
   public function getKey(): string
   {
-    return hash('sha256', serialize($this->toArray()));
+    return $this->key;
   }
-
 }

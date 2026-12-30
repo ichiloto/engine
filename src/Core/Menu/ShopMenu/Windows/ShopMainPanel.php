@@ -5,7 +5,7 @@ namespace Ichiloto\Engine\Core\Menu\ShopMenu\Windows;
 use Ichiloto\Engine\Core\Menu\ShopMenu\ShopMenu;
 use Ichiloto\Engine\Core\Rect;
 use Ichiloto\Engine\Entities\Inventory\InventoryItem;
-use Ichiloto\Engine\Entities\Inventory\EquipmentIcon;
+use Ichiloto\Engine\Entities\Inventory\InventoryIcon;
 use Ichiloto\Engine\IO\Console\TerminalText;
 use Ichiloto\Engine\UI\SelectionStyle;
 use Ichiloto\Engine\UI\Text\TerminalMenuRow;
@@ -115,7 +115,7 @@ class ShopMainPanel extends Window
     foreach ($this->items as $index => $item) {
       $prefix = $index === $this->activeItemIndex ? '>' : ' ';
       $price = $item->price * $this->priceRate;
-      $line = TerminalMenuRow::compose(EquipmentIcon::getItemLabel($item), "{$price} {$symbol}",
+      $line = TerminalMenuRow::compose(InventoryIcon::fromItem($item)->formatLabel($item->name), "{$price} {$symbol}",
         min(50, $contentWidth), prefix: " {$prefix} ", valueWidth: 10);
       $line = TerminalText::padRight($line, $contentWidth);
 

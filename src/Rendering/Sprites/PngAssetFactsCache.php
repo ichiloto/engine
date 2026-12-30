@@ -81,10 +81,11 @@ final class PngAssetFactsCache
     }
   }
 
-  /** @return array{version: string, pixels: ?array, edge: array<int, int>}|null */
-  public function find(string $path, string $revision, ?SpriteSourceRect $crop, int $width, int $height): ?array
+  /** @return array{version: string, pixels: ?array, edge: array<int, int>, solidRows?: list<array{int, int, int}>}|null */
+  public function find(string $path, string $revision, ?SpriteSourceRect $crop, int $width, int $height,
+    bool $withSolidRows = false): ?array
   {
-    $key = $this->getKey($path, $crop);
+    $key = $this->getKey($path, $crop, $withSolidRows);
     $file = $this->directory . '/' . $key . '.json';
     try {
       if (!LocalDataFiles::runFileOperation(static fn(): bool => is_file($file))) { return null; }
@@ -112,24 +113,43 @@ final class PngAssetFactsCache
         }
         $columns[$pair[0]] = $pair[1]; $previous = $pair[0];
       }
-      return ['version' => $revision, 'pixels' => $pixels, 'edge' => $columns];
+      $facts = ['version' => $revision, 'pixels' => $pixels, 'edge' => $columns];
+      if ($withSolidRows) {
+        $rows = $record['solidRows'] ?? null;
+        if (!is_array($rows) || !array_is_list($rows) || count($rows) > $height) {
+          throw new RuntimeException('Generated facts record has invalid solid rows.');
+        }
+        $previousRow = -1;
+        foreach ($rows as $row) {
+          if (!is_array($row) || !array_is_list($row) || count($row) !== 3
+            || !is_int($row[0]) || !is_int($row[1]) || !is_int($row[2])
+            || $pixels === null || $row[0] <= $previousRow || $row[0] < $pixels[1] || $row[0] >= $pixels[1] + $pixels[3]
+            || $row[1] < $pixels[0] || $row[1] >= $row[2] || $row[2] > $pixels[0] + $pixels[2]) {
+            throw new RuntimeException('Generated facts record has invalid solid-row coordinates.');
+          }
+          $previousRow = $row[0];
+        }
+        $facts['solidRows'] = $rows;
+      }
+      return $facts;
     } catch (RuntimeException|JsonException $failure) {
       $this->report($key . ':' . $revision, $failure);
       return null;
     }
   }
 
-  /** @param array{version: string, pixels: ?array, edge: array<int, int>} $facts */
+  /** @param array{version: string, pixels: ?array, edge: array<int, int>, solidRows?: list<array{int, int, int}>} $facts */
   public function store(string $path, string $revision, ?SpriteSourceRect $crop, int $width, int $height, array $facts): void
   {
-    $key = $this->getKey($path, $crop);
+    $key = $this->getKey($path, $crop, isset($facts['solidRows']));
     $file = $this->directory . '/' . $key . '.json';
     try {
       $this->validateDirectoryPath();
       $pairs = [];
       foreach ($facts['edge'] as $column => $row) { $pairs[] = [$column, $row]; }
       $raw = json_encode(['schema' => self::SCHEMA, 'key' => $key, 'revision' => $revision,
-        'size' => [$width, $height], 'pixels' => $facts['pixels'], 'edge' => $pairs], JSON_THROW_ON_ERROR);
+        'size' => [$width, $height], 'pixels' => $facts['pixels'], 'edge' => $pairs,
+        ...(isset($facts['solidRows']) ? ['solidRows' => $facts['solidRows']] : [])], JSON_THROW_ON_ERROR);
       if (strlen($raw) > self::MAX_RECORD_BYTES) { throw new RuntimeException('Generated facts exceed the cache record byte bound.'); }
       LocalDataFiles::ensureDirectoryExists($this->directory);
       $this->validateFilePath($file);
@@ -143,10 +163,11 @@ final class PngAssetFactsCache
     } catch (RuntimeException|JsonException $failure) { $this->report($key . ':' . $revision, $failure); }
   }
 
-  private function getKey(string $path, ?SpriteSourceRect $crop): string
+  private function getKey(string $path, ?SpriteSourceRect $crop, bool $withSolidRows): string
   {
     return hash('sha256', self::SCHEMA . "\0" . $path . "\0"
-      . ($crop === null ? 'whole' : implode(':', [$crop->x, $crop->y, $crop->width, $crop->height])));
+      . ($crop === null ? 'whole' : implode(':', [$crop->x, $crop->y, $crop->width, $crop->height]))
+      . ($withSolidRows ? "\0solid-rows" : ''));
   }
 
   private function isValidBounds(mixed $pixels, int $width, int $height): bool

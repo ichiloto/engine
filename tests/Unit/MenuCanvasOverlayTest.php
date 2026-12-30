@@ -15,6 +15,19 @@ function createOverlayTestTheme(): MenuPresentationCatalog
   return new MenuPresentationCatalog(__DIR__ . '/../Fixtures/Renderer', ['schema' => 'ichiloto.menu/1']);
 }
 
+it('keeps the depth between a local menu caption and its image above the whole base', function (int $captionLayer) {
+  $bounds = new CanvasRectangle(0, 0, 8, 8);
+  $base = new PresentationCanvas(100, 100, [new CanvasImage('field', 'test-sprite.png', $bounds, 3)]);
+  $image = new CanvasImage('badge', 'test-sprite.png', $bounds, 8);
+  $caption = new CanvasTextLayer('caption', $captionLayer, 0, 0, new RendererGridConfig(4, 1, 8, 16),
+    [new PresentationTextRun(0, 0, 'Deal')]);
+  $overlay = new PresentationCanvas(100, 100, [$image], textLayers: [$caption]);
+  $combined = MenuCanvas::overlay($base, $overlay, createOverlayTestTheme());
+  $raised = $combined->textLayers[0]->layer;
+  expect($raised)->toBeGreaterThan($base->images[0]->layer)
+    ->and($combined->images[1]->layer - $raised)->toBe($image->layer - $captionLayer);
+})->with(['overlapping' => 1, 'already above' => 10, 'signed' => -2]);
+
 it('keeps the complete scene fitting choice while stacking shared menu overlays', function () {
   $base = new PresentationCanvas(100, 100, viewportFit: CanvasViewportFit::CONTAIN);
   $combined = MenuCanvas::overlay($base, new PresentationCanvas(100, 100), createOverlayTestTheme());

@@ -227,7 +227,7 @@ it('exports all owned ground-span fields and keeps omitted orientation byte-comp
   expect($schema['field'])->toBe('groundSpan')->and($schema['tipField'])->toBe('tip')
     ->and($schema['captureField'])->toBe('targetCaptureFrame')
     ->and($schema['conflictingTrackFields'])->toBe(\Ichiloto\Engine\Animations\Timelines\EffectGroundSpan::CONFLICTING_TRACK_FIELDS)
-    ->and($schema['orientations'])->toBe(['rigid', 'upright']);
+    ->and($schema['orientations'])->toBe(['rigid', 'upright', 'horizontal']);
   $source = ['tip' => ['x' => .1, 'y' => .5]];
   expect(\Ichiloto\Engine\Animations\Timelines\EffectGroundSpan::fromArray($source)->toArray())->toBe($source);
 });
@@ -285,3 +285,21 @@ it('refuses malformed ground-span orientation before rendering', function (mixed
     'tip' => ['x' => .1, 'y' => .5], 'orientation' => $orientation]))
     ->toThrow(InvalidArgumentException::class, 'groundSpan.orientation');
 })->with(['null' => [null], 'unknown' => ['invented'], 'bool' => [true], 'array' => [[]]]);
+
+it('projects a horizontal light along the source row without moving the recipient', function (int $x) {
+  $snapshot = groundSpanSnapshot([[$x, 20]], new Vector2(100, 50));
+  $strip = GraphicalBattleGroundSpan::createStrip($snapshot, new SpriteSourceRect(0, 0, 80, 20),
+    ['orientation' => 'horizontal', 'tip' => ['x' => .1, 'y' => .5]], new PresentationSpritePivot(.9, .5));
+  [$u, $v] = $strip->getSourcePoint($x, 50);
+  expect($v)->toEqualWithDelta(.5, 1e-10)->and($u)->toEqualWithDelta($x < 100 ? .1 : .9, 1e-10)
+    ->and($snapshot->getGroundSpanEndpoint())->toEqual(new Vector2($x, 20));
+})->with([10, 190]);
+
+it('reports a zero horizontal reach before submitting a strip', function () {
+  $snapshot = groundSpanSnapshot([[100, 20]], new Vector2(100, 50));
+  $span = \Ichiloto\Engine\Animations\Timelines\EffectGroundSpan::fromArray([
+    'orientation' => 'horizontal', 'tip' => ['x' => .1, 'y' => .5],
+  ]);
+  expect(fn() => $snapshot->resolveGroundSpan($span))
+    ->toThrow(InvalidArgumentException::class, 'distinct horizontal positions');
+});

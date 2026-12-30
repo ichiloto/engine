@@ -67,7 +67,7 @@ final class Animation
     }
     $this->roles = $validatedRoles;
     $this->movement = $movement;
-    if (($movement === ActionMovement::FLASH_STEP) !== ($flashStep !== null)
+    if ($movement->isFlashStep() !== ($flashStep !== null)
       || ($flashStep !== null && $sourceEffect !== null && $sourceEffectAnchor !== SourceEffectAnchor::TARGET)) {
       throw new \InvalidArgumentException('Flash step requires its own timing and any caster effect must start with the target effect.');
     }

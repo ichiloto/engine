@@ -3,6 +3,7 @@
 namespace Ichiloto\Engine\Scenes;
 
 use Ichiloto\Engine\Core\Clocks\RuntimeClock;
+use Ichiloto\Engine\Diagnostics\LatencyTrace;
 
 use Ichiloto\Engine\IO\Console\Console;
 
@@ -31,6 +32,8 @@ use Ichiloto\Engine\Exceptions\NotFoundException;
 use Ichiloto\Engine\IO\SaveManager;
 use Ichiloto\Engine\IO\Input;
 use Ichiloto\Engine\IO\InputManager;
+use Ichiloto\Engine\Rendering\Assets\AssetHoldPrefetch;
+use Ichiloto\Engine\Rendering\Assets\AssetHoldResource;
 use Ichiloto\Engine\Rendering\Sprites\PngAssetPreflight;
 use Ichiloto\Engine\Rendering\ScreenTransition;
 use Ichiloto\Engine\Rendering\ScreenTransitionCatalog;
@@ -733,7 +736,9 @@ class SceneManager implements CanStart, CanRender, CanUpdate
       throw new \LogicException('A battle already owns the scene transition.');
     }
 
+    $started = LatencyTrace::getTimeNow();
     $config = $this->battleLoader->newConfig($party, $troop, $events, $extraSettings);
+    LatencyTrace::end('battle.entry.configure', $started, ['battle' => $config->entryExecutionId]);
     $config->partyRoster->promoteReservesAfterWipeout();
     if ($config->partyRoster->isDefeated) {
       $this->loadGameOverScene();
@@ -768,6 +773,15 @@ class SceneManager implements CanStart, CanRender, CanUpdate
     $assetRoot = $runtime->getAssetRoot();
     $canPreparePresentation = $runtime->supports(RendererSessionConfig::GRAPHICAL_CANVAS)
       && BattlePresentationCatalog::exists($assetRoot);
+    $backdrop = null;
+    $backdropVersions = null;
+    if ($canPreparePresentation && $runtime->supports(RendererSessionConfig::ASSET_HOLDS)) {
+      [$resource, $backdropVersions] = $this->inspectEntryBackdrop($config, $assetRoot);
+      if ($resource !== null && $backdropVersions !== null) {
+        $backdrop = new AssetHoldPrefetch($runtime->assetHolds);
+        $backdrop->selectResources('battle-entry-backdrop', static fn(): array => [$resource]);
+      }
+    }
     $artwork = new BattleArtworkPreparation(fn(): ?BattleArtworkFacts => $runtime->supports(RendererSessionConfig::GRAPHICAL_CANVAS)
       ? $this->collectBattleEntryFacts($config, $assetRoot) : null);
     $prepared = null;
@@ -777,9 +791,11 @@ class SceneManager implements CanStart, CanRender, CanUpdate
     $this->transitionFocusPaused = false;
     $this->sceneTransition = ScreenTransition::startHandoff($treatment,
       $runtime->setScreenHandoffPhase(...),
-      function () use ($config, $runtime, $assetRoot, $treatment, $artwork, $canPreparePresentation, &$prepared): bool {
+      function () use ($config, $runtime, $assetRoot, $treatment, $artwork, $canPreparePresentation,
+        $backdrop, $backdropVersions, &$prepared): bool {
         return PngAssetPreflight::runWithSnapshot(function () use (
-          $config, $runtime, $assetRoot, $treatment, $artwork, $canPreparePresentation, &$prepared
+          $config, $runtime, $assetRoot, $treatment, $artwork, $canPreparePresentation,
+          $backdrop, $backdropVersions, &$prepared
         ): bool {
           if ($prepared !== null) {
             [$battleScene, $presentation, $versions] = $prepared;
@@ -808,6 +824,15 @@ class SceneManager implements CanStart, CanRender, CanUpdate
               $battleScene->runWithEntryPresentation($presentation, fn() => $this->enterBattleScene($config));
               $prepared = null;
             }
+            LatencyTrace::record('battle.entry.scene_attached', ['battle' => $config->entryExecutionId]);
+            if ($backdrop !== null) {
+              try {
+                if ($this->currentScene instanceof BattleScene
+                  && PngAssetPreflight::hasReadVersions($assetRoot, $backdropVersions)) {
+                  $this->currentScene->prepareWithEntryBackdrop($backdrop);
+                }
+              } finally { $backdrop->clear(); }
+            }
             if ($treatment !== null) {
               $runtime->replaceScreenHandoff();
               // Queue the incoming composition while the Engine still owns a full cover.
@@ -819,11 +844,12 @@ class SceneManager implements CanStart, CanRender, CanUpdate
       },
       fn(): bool => $treatment === null || ($this->currentScene instanceof BattleScene
         && $this->currentScene->isStarted() && $this->currentScene->canPresentSceneFrame()),
-      function () use ($runtime, $treatment, $artwork, &$prepared): void {
+      function () use ($runtime, $treatment, $artwork, $backdrop, &$prepared): void {
         $prepared = null;
         $complete = $this->sceneTransition?->phase === ScreenTransitionPhase::COMPLETE;
         $this->sceneTransition = null;
         $artwork->cancel();
+        $backdrop?->clear();
         if ($treatment !== null) { $runtime->endScreenHandoff(); }
         InputManager::resetState(true);
         if ($complete && $this->currentScene instanceof BattleScene) { $this->currentScene->completeGraphicalEntry(); }
@@ -833,6 +859,25 @@ class SceneManager implements CanStart, CanRender, CanUpdate
         }
       });
     if ($treatment === null) { $this->sceneTransition->update(0); }
+  }
+
+  /** Arena decode can start independently of battler geometry. The scene still owns admission and reveal.
+   * @return array{0: ?AssetHoldResource, 1: ?array}
+   */
+  private function inspectEntryBackdrop(BattleConfig $config, string $assetRoot): array
+  {
+    try {
+      $catalog = BattlePresentationCatalog::load($assetRoot);
+      $arena = $catalog?->getArenaFor($config);
+      if ($arena === null || $catalog->ui === null) { return [null, null]; }
+      return PngAssetPreflight::captureReadVersions($assetRoot, static function () use ($assetRoot, $catalog, $arena): AssetHoldResource {
+        PngAssetPreflight::getContentIdentity($assetRoot, $arena->background->asset);
+        return GraphicalBattlePresentation::describeArenaResource($arena, $catalog->ui->getForArena($arena));
+      });
+    } catch (Throwable $error) {
+      Debug::warn('Battle backdrop could not be prepared in advance: ' . $error->getMessage());
+      return [null, null];
+    }
   }
 
   protected function collectBattleEntryFacts(BattleConfig $config, string $assetRoot): ?BattleArtworkFacts

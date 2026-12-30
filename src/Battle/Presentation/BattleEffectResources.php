@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Ichiloto\Engine\Battle\Presentation;
 
 use Ichiloto\Engine\Animations\ActionAnimationResolver;
+use Ichiloto\Engine\Animations\Animation;
 use Ichiloto\Engine\Animations\AnimationLibrary;
 use Ichiloto\Engine\Animations\Timelines\CompiledEffectTimeline;
 use Ichiloto\Engine\Animations\Timelines\EffectPresentation;
@@ -14,6 +15,7 @@ use Ichiloto\Engine\Battle\Actions\SkillBattleAction;
 use Ichiloto\Engine\Battle\BattleAction;
 use Ichiloto\Engine\Battle\InherentAttack;
 use Ichiloto\Engine\Cutscenes\Summons\SummonCutsceneLibrary;
+use Ichiloto\Engine\Cutscenes\Summons\SummonCompiledCutscene;
 use Ichiloto\Engine\Entities\Interfaces\CharacterInterface;
 use Ichiloto\Engine\Rendering\Assets\AssetHoldResource;
 use Ichiloto\Engine\Scenes\Battle\BattleConfig;
@@ -50,6 +52,13 @@ final class BattleEffectResources
   public function getActionAnimationId(CharacterInterface $actor, BattleAction $action): ?int
   {
     return ActionAnimationResolver::resolveForAction($action, $actor, $this->animations)?->id;
+  }
+
+  /** A resolved summon supplies its own film, so its caster enters on the ordinary step. */
+  public function getActionAnimationForPreparation(CharacterInterface $actor, BattleAction $action): ?Animation
+  {
+    return $this->resolveActionSummon($action) === null
+      ? ActionAnimationResolver::resolveForAction($action, $actor, $this->animations) : null;
   }
 
   /** Resolves one actual action without selecting targets, firing cues or executing combat.
@@ -94,16 +103,20 @@ final class BattleEffectResources
    */
   private function resolveActionTimelines(CharacterInterface $actor, BattleAction $action): array
   {
-    if ($action instanceof SkillBattleAction) {
-      $this->summons ??= new SummonCutsceneLibrary(
-        $this->effects->assetRoot . '/Cutscenes/Summons', cacheForBattle: true, assetRoot: $this->effects->assetRoot);
-      $summon = $this->summons->loadCompiledOrCompileByLinkedActionId($action->skill->name, EffectPresentation::GRAPHICAL);
-      if ($summon !== null) { return [$summon]; }
-    }
+    $summon = $this->resolveActionSummon($action);
+    if ($summon !== null) { return [$summon]; }
     $animation = ActionAnimationResolver::resolveForAction($action, $actor, $this->animations);
     return array_map(fn(string $id): CompiledEffectTimeline => $this->effects->load($id, forBattle: true),
       array_values(array_unique(array_filter([$animation?->sourceEffect, $animation?->targetEffect],
         static fn($id): bool => $id !== null))));
+  }
+
+  private function resolveActionSummon(BattleAction $action): ?SummonCompiledCutscene
+  {
+    if (!$action instanceof SkillBattleAction) { return null; }
+    $library = $action->getSummonLibrary() ?? ($this->summons ??= new SummonCutsceneLibrary(
+      $this->effects->assetRoot . '/Cutscenes/Summons', cacheForBattle: true, assetRoot: $this->effects->assetRoot));
+    return $library->loadCompiledOrCompileByLinkedActionId($action->skill->name, EffectPresentation::GRAPHICAL);
   }
 
   /** The production command sampler owns phase clocks, reduced motion, target contacts and clearing.
@@ -111,28 +124,33 @@ final class BattleEffectResources
    * @return array<string, AssetHoldResource>
    */
   public static function collectCommandFrameResources(BattleCommandPlayback $playback, string $assetRoot,
-    int $frame, bool $reducedMotion): array
+    int $frame, bool $reducedMotion, ?BattleArenaDefinition $arena = null): array
   {
-    return self::collectSampleResources($playback->createPresentationSample($frame), $assetRoot, $reducedMotion);
+    return self::collectSampleResources($playback->createPresentationSample($frame), $assetRoot, $reducedMotion, $arena);
   }
 
   /** @return array<string, AssetHoldResource> */
   public static function collectCommandResourcesAt(BattleCommandPlayback $playback, string $assetRoot,
-    float $seconds, bool $reducedMotion): array
+    float $seconds, bool $reducedMotion, ?BattleArenaDefinition $arena = null): array
   {
-    return self::collectSampleResources($playback->createPresentationSampleAt($seconds), $assetRoot, $reducedMotion);
+    return self::collectSampleResources($playback->createPresentationSampleAt($seconds), $assetRoot, $reducedMotion, $arena);
   }
 
   /** @return array<string, AssetHoldResource> */
-  private static function collectSampleResources(BattleCommandPlayback $sample, string $assetRoot, bool $reducedMotion): array
+  private static function collectSampleResources(BattleCommandPlayback $sample, string $assetRoot, bool $reducedMotion,
+    ?BattleArenaDefinition $arena): array
   {
     if ($sample->isCompleted) { return []; }
     $frame = $sample->session->currentFrame;
     $resources = self::collectSegments($sample->getActiveSegments($reducedMotion), $assetRoot, false);
     $stage = $sample->plan->getCinematicStageFrame($frame, $reducedMotion);
+    $backdrop = $stage?->getArenaBackdrop($arena, $assetRoot);
+    if ($backdrop !== null) {
+      $resource = AssetHoldResource::fromCanvasImage($backdrop);
+      $resources[$resource->getKey()] = $resource;
+    }
     if ($stage?->drawsContent) {
-      $segments = array_values(array_filter($sample->plan->getCinematicStageSegments($frame, $reducedMotion),
-        static fn(array $segment): bool => $segment['startFrame'] <= $stage->contentFrame && $stage->contentFrame <= $segment['endFrame']));
+      $segments = $sample->plan->getCinematicStageSegments($frame, $reducedMotion, $stage->contentFrame);
       $resources = array_replace($resources, self::collectSegments(
         EffectSegmentComposition::compose($segments, EffectPresentation::GRAPHICAL, $reducedMotion), $assetRoot, true));
     }

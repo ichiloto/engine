@@ -625,6 +625,14 @@ class Camera implements CanStart, CanResume, CanRender, CanUpdate
     }
   }
 
+  /** Keep the current shot without constraining a subsequent authored camera move. */
+  public function holdFraming(object $owner): void
+  {
+    if ($this->framingOwner !== $owner) { return; }
+    $this->framingRange = null;
+    if ($this->framingPositionRevision !== $this->positionRevision) { $this->clearFraming($owner); }
+  }
+
   /** Closing an older overlay never releases a newer owner's view. */
   public function clearFraming(object $owner, float $motionSeconds = 0.0,
     CameraMotionEasing $easing = CameraMotionEasing::SMOOTHSTEP): void

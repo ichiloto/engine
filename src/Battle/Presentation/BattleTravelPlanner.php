@@ -24,12 +24,15 @@ final class BattleTravelPlanner
    * Touching ground boundaries is permitted; overlapping their interiors is not.
    * Equal horizontal foot anchors require an explicit facing sign (-1 left, +1 right).
    * The source's visible body and footing remain inside the arena throughout.
+   * A far-side landing prefers the target's opposite footing edge, within the
+   * ground band and clear of standing and reaction silhouettes. The strike
+   * point stays attached to the target independently of the landing.
    * @param list<CanvasRectangle> $blockers Other battlers' ground footings, never whole tall sprite bounds.
    */
   public static function plan(BattleTravelSubject $source, BattleTravelSubject $target, CanvasRectangle $arena,
     Vector2 $reach, array $blockers = [], ?Vector2 $strikePoint = null,
     float $advanceSpeed = 600.0, float $returnSpeed = 900.0, ?int $facingSign = null, bool $usesFarPose = false,
-    ?BattlePoseAngleVariant $arrivalPose = null): BattleTravelPlan
+    ?BattlePoseAngleVariant $arrivalPose = null, ?BattleTravelLandingSelection $landing = null): BattleTravelPlan
   {
     if (!is_finite($reach->x) || $reach->x < 0 || !is_finite($reach->y)
       || ($strikePoint !== null && (!is_finite($strikePoint->x) || !is_finite($strikePoint->y)))
@@ -59,20 +62,57 @@ final class BattleTravelPlanner
       $arena->y - min($foot[1], $source->body->y - $source->footY),
       $arena->x + $arena->width - max($foot[2], $source->body->x + $source->body->width - $source->footX),
       $arena->y + $arena->height - max($foot[3], $source->body->y + $source->body->height - $source->footY)];
-    // Stay on the approaching side of the target anchor, including a vertically aligned start.
-    // Returning samples the same route without turning around.
-    if ($sign < 0) { $allowed[0] = max($allowed[0], $target->footX); }
-    else { $allowed[2] = min($allowed[2], $target->footX); }
-    if (!BattleRectangleRoute::contains($allowed, $start) || !BattleRectangleRoute::contains($allowed, $end)) {
+    if ($landing === null) {
+      // Conventional contact must stay on the approaching side of the target.
+      if ($sign < 0) { $allowed[0] = max($allowed[0], $target->footX); }
+      else { $allowed[2] = min($allowed[2], $target->footX); }
+    }
+    if (!BattleRectangleRoute::contains($allowed, $start)
+      || ($landing === null && !BattleRectangleRoute::contains($allowed, $end))) {
       return $blocked(BattleTravelFailure::OUTSIDE_ARENA);
     }
     $obstacles = array_map(static fn(CanvasRectangle $box): array => [
       $box->x - $foot[2], $box->y - $foot[3],
       $box->x + $box->width - $foot[0], $box->y + $box->height - $foot[1]], [...$blockers, $target->footing]);
     if (BattleRectangleRoute::isOccupied($start, $obstacles)) { return $blocked(BattleTravelFailure::START_OCCUPIED); }
-    if (BattleRectangleRoute::isOccupied($end, $obstacles)) { return $blocked(BattleTravelFailure::CONTACT_OCCUPIED); }
-    $route = BattleRectangleRoute::findRoute($start, $end, $allowed, $obstacles);
+    if ($landing === null && BattleRectangleRoute::isOccupied($end, $obstacles)) {
+      return $blocked(BattleTravelFailure::CONTACT_OCCUPIED);
+    }
+    if ($landing === null) {
+      $route = BattleRectangleRoute::findRoute($start, $end, $allowed, $obstacles);
+    } else {
+      $targetClearance = $obstacles[array_key_last($obstacles)];
+      $preferred = new Vector2($targetClearance[$sign < 0 ? 0 : 2], $target->footY);
+      $held = $landing->heldBounds;
+      $landingArea = [
+        max($allowed[0], $arena->x + $source->footX - $held->x),
+        max($allowed[1], $arena->y + $source->footY - $held->y, $landing->ground->top),
+        min($allowed[2], $arena->x + $arena->width + $source->footX - $held->x - $held->width),
+        min($allowed[3], $arena->y + $arena->height + $source->footY - $held->y - $held->height, $landing->ground->bottom),
+      ];
+      $return = $landing->returnBounds;
+      $reaction = $landing->targetBounds;
+      if ($return !== null && $reaction !== null) {
+        if (count($obstacles) === BattleRectangleRoute::MAX_OBSTACLES) {
+          return $blocked(BattleTravelFailure::CAPACITY);
+        }
+        $allowed[1] = max($allowed[1], $landing->ground->top);
+        $allowed[3] = min($allowed[3], $landing->ground->bottom);
+        // Expand the selected target's visible envelope by the moving return
+        // pose around its foot. The visibility graph then protects the whole
+        // return, including the gaps between sampled frames.
+        $obstacles[] = [
+          $reaction->x - ($return->x + $return->width - $source->footX),
+          $reaction->y - ($return->y + $return->height - $source->footY),
+          $reaction->x + $reaction->width - ($return->x - $source->footX),
+          $reaction->y + $reaction->height - ($return->y - $source->footY),
+        ];
+      }
+      $route = BattleTravelLandingSelection::findRoute($start, $allowed, $obstacles, $preferred,
+        $target->footX, $sign, $landing->poseRows, $landing->battlerRows, $landingArea);
+    }
     return $route === null ? $blocked(BattleTravelFailure::NO_ROUTE)
       : new BattleTravelPlan($route, $contact[0], $contact[1], $sign, $advanceSpeed, $returnSpeed, usesFarPose: $usesFarPose, arrivalPose: $arrivalPose);
   }
+
 }

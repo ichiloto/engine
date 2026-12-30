@@ -64,6 +64,20 @@ final class GraphicalBattleResults
     return $skin;
   }
 
+  /** @return list<string> All pages of this award, including loot from the current menu theme. */
+  public static function getAssetPaths(BattleResultsSkin $skin, BattleRewards $rewards, ?MenuPresentationCatalog $theme): array
+  {
+    $actors = array_map(static fn(BattleProgression $award): string => $award->after->actorId, $rewards->progression);
+    $assets = $skin->getAssetPaths($actors);
+    if ($theme?->icons !== null && BattleResultsContent::hasItemIcons($rewards)) {
+      foreach ($rewards->items as $item) {
+        $asset = $theme->icons->asset($item['icon']);
+        if ($asset !== null) { $assets[] = $asset; }
+      }
+    }
+    return array_values(array_unique($assets));
+  }
+
   /** Resolve replaceable whole images once for the disposable Results presentation. */
   public static function prepare(BattleResultsSkin $skin, string $root, array $battlefield = [], array|BattleRewards|null $actorIds = null): BattleResultsSkin
   {
@@ -208,12 +222,24 @@ final class GraphicalBattleResults
       $this->total($id, $label, $value, self::TOTAL_ROWS[count($totals)][$index]);
     }
     $items = BattleResultsContent::itemLines($rewards);
+    $itemIconSpace = BattleResultsContent::hasItemIcons($rewards) ? 26 : 0;
     $this->line('items-title', Vocabulary::getTerm($items === [] ? 'battle.no_items' : 'battle.items'), 856, 278, 414, 11, 22, 'muted');
     foreach ($this->page($items, 4) as $index => $item) {
       $y = 307 + 27 * $index;
       $alpha = $this->playback->reveal(0.65 + $index * 0.075);
       $quantityWidth = max(26, mb_strlen($item['quantity']) * 13);
-      $this->line('item-name-' . $index, $item['name'], 856, $y, 403 - $quantityWidth, 13, 26, 'text', alpha: $alpha);
+      if (($icon = $item['icon'] ?? null) !== null) {
+        $registry = $this->controls->icons;
+        $asset = $registry?->asset($icon);
+        if ($asset !== null) {
+          $this->contain('item-icon-' . $index, CanvasNineSlice::getFromPng($registry->assetRoot, $asset),
+            new CanvasRectangle(856, $y + 4, 18, 18), $alpha);
+        } else {
+          $this->line('item-icon-' . $index, $icon->gridGlyph, 856, $y, 20, 10, 26, 'text', alpha: $alpha);
+        }
+      }
+      $this->line('item-name-' . $index, $item['name'], 856 + $itemIconSpace, $y, 403 - $quantityWidth - $itemIconSpace,
+        13, 26, 'text', alpha: $alpha);
       $this->line('item-quantity-' . $index, $item['quantity'], 1270 - $quantityWidth, $y, $quantityWidth,
         13, 26, 'text', 'right', $alpha);
     }

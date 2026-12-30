@@ -4,9 +4,12 @@ namespace Ichiloto\Engine\Battle\Engines\TurnBasedEngines\Traditional\States;
 
 use Closure;
 use Ichiloto\Engine\Battle\Presentation\BattleArtworkPreparation;
+use Ichiloto\Engine\Battle\Presentation\BattlePoseRole;
+use Ichiloto\Engine\Diagnostics\LatencyTrace;
 use Ichiloto\Engine\Animations\Animation;
 use Ichiloto\Engine\Rendering\Sprites\PngAssetPreflight;
 use Ichiloto\Engine\Animations\ActionAnimationResolver;
+use Ichiloto\Engine\Animations\ActionMovement;
 use Ichiloto\Engine\Core\Timers;
 use Ichiloto\Engine\Core\Time;
 use Ichiloto\Engine\Animations\Timelines\LegacyAnimationTimeline;
@@ -441,11 +444,14 @@ class ActionExecutionState extends TurnState
       $this->command->begin();
       return;
     }
+    LatencyTrace::record('battle.command.committed',
+      ['battle' => $context->ui->getBattleConfig()?->entryExecutionId, 'actor' => $actor->name, 'action' => $actionName]);
     $summonCutscene = $action !== null ? $this->resolveSummonCutscene($action) : null;
     $actionAnimation = $summonCutscene instanceof SummonCompiledCutscene
       ? null
       : $this->resolveActionAnimation($action, $actor);
-    $artwork = $context->ui->takeActionArtworkPreparation($actor, $actionAnimation?->id);
+    $artwork = $context->ui->takeActionArtworkPreparation(
+      $actor, $actionAnimation?->id, BattlePoseRole::getForAction($action), $actionAnimation?->movement ?? ActionMovement::STEP);
     if ($artwork === null) {
       $this->startPreparedCommand($context, $actor, $targets, $action, $actionName, $resolveAction,
         $timings, $summonCutscene, $actionAnimation);
@@ -536,10 +542,10 @@ class ActionExecutionState extends TurnState
       },
       targetScale: $actionAnimation === null ? \Ichiloto\Engine\Animations\EffectScale::DEFAULT
         : ActionAnimationResolver::getExplicitAnimationScale($action),
-      sourceEffectAnchor: $presentation === EffectPresentation::GRAPHICAL
+      sourceEffectAnchor: $presentation === EffectPresentation::GRAPHICAL || ($actionAnimation?->flashStep?->useTargetTimelineClock ?? false)
         ? ($actionAnimation?->sourceEffectAnchor ?? \Ichiloto\Engine\Animations\SourceEffectAnchor::SOURCE)
         : \Ichiloto\Engine\Animations\SourceEffectAnchor::SOURCE,
-      movement: $actionAnimation?->movement ?? \Ichiloto\Engine\Animations\ActionMovement::STEP,
+      movement: $actionAnimation?->movement ?? ActionMovement::STEP,
       animationId: $actionAnimation?->id,
       flashStep: $actionAnimation?->flashStep,
       targetImpactSeconds: $actionAnimation?->targetImpactSeconds);

@@ -86,6 +86,12 @@ final class EffectTimelineValidator
       if (!is_array($data['stage'])) { throw new InvalidArgumentException('Cinematic stage must be a descriptor.'); }
       $stage = CinematicStage::fromArray($data['stage'], $length, $rest);
       if ($cadence !== EffectCadence::FIXED) { throw new InvalidArgumentException('Cinematic stage requires its own fixed authored clock.'); }
+      if (!$forBattle && $stage->requiresBattleArena()) {
+        throw new InvalidArgumentException('Cinematic arena backdrops and lighting require a battle stage.');
+      }
+      foreach ($stage->data['arenaBackdrops'] ?? [] as $key) {
+        foreach ($key['assets'] ?? [] as $asset) { PngAssetPreflight::inspect($this->assetRoot, $asset); }
+      }
     }
     if ($forStage && $presentation === EffectPresentation::GRAPHICAL && ($stage === null || $playback !== 'once')) {
       throw new InvalidArgumentException('A caller-owned stage presentation needs a stage and once playback.');
@@ -94,7 +100,7 @@ final class EffectTimelineValidator
     if (!is_array($tracks) || !array_is_list($tracks) || (!$forSummon && !$forStage && $tracks === []) || count($tracks) > 32) {
       throw new InvalidArgumentException("Effect {$id} needs a list of 1..32 tracks.");
     }
-    $ids = $normalized = $motionScopes = [];
+    $ids = $normalized = $motionScopes = $stageImageTrackIds = [];
     $hasImages = $imageRestCovered = $stageRestCovered = $hasTerminalLane = false;
     foreach ($tracks as $track) {
       if (!is_array($track) || !is_string($track['id'] ?? null) || isset($ids[$track['id']])
@@ -121,8 +127,7 @@ final class EffectTimelineValidator
       $ids[$track['id']] = true;
       // Unselected graphical resources are not dependencies of terminal playback.
       if (!$presentation->acceptsSegment(['layer' => $track['type'], 'presentation' => $scope])) { continue; }
-      if ($forStage && $presentation === EffectPresentation::GRAPHICAL
-        && ($track['type'] !== 'image' || ($track['anchor'] ?? null) !== 'stage')) {
+      if ($forStage && $presentation === EffectPresentation::GRAPHICAL && !self::isStageImageTrack($track)) {
         throw new InvalidArgumentException('A caller-owned stage presentation accepts only stage image tracks.');
       }
       if ($track['type'] === 'glyph-lane') {
@@ -224,7 +229,7 @@ final class EffectTimelineValidator
         || ($track['type'] ?? null) !== 'image' || !is_string($track['id'] ?? null)) {
         throw new InvalidArgumentException("Effect {$id} currently accepts image tracks with id, asset, sheet, cells, depth and keyframes.");
       }
-      $onStage = ($track['anchor'] ?? null) === 'stage';
+      $onStage = self::isStageImageTrack($track);
       if (isset($track['anchor']) && !in_array($track['anchor'], ['caster', 'target', 'screen',
         ...($forBattle ? ['target-group'] : []), ...($acceptsStage ? ['stage'] : [])], true)) {
         throw new InvalidArgumentException("Effect {$id} has an invalid image anchor.");
@@ -314,7 +319,7 @@ final class EffectTimelineValidator
       }
       if (isset($flight) && array_key_exists('tipX', $flight)) {
         $tip = $flight['tipX'];
-        if (($flight['route'] ?? null) !== EffectFlightRoute::STRAIGHT->value || !isset($track['facing'])
+        if (!in_array($flight['route'] ?? null, [EffectFlightRoute::STRAIGHT->value, EffectFlightRoute::HORIZONTAL_EXIT->value], true) || !isset($track['facing'])
           || (!is_int($tip) && !is_float($tip)) || !is_finite((float)$tip) || $tip < 0 || $tip > 1) {
           throw new InvalidArgumentException("Effect {$id} flight tipX requires a directional straight flight and a normalized source point.");
         }
@@ -389,6 +394,7 @@ final class EffectTimelineValidator
         $end = $frame['frame'] + $frame['duration'] - 1;
       }
       if ($onStage) {
+        $stageImageTrackIds[$track['id']] = true;
         $stageRestCovered = $stageRestCovered || array_any($keyframes,
           static fn(array $frame): bool => $frame['frame'] <= $stage->restFrame
             && $stage->restFrame < $frame['frame'] + $frame['duration']);
@@ -401,7 +407,13 @@ final class EffectTimelineValidator
     if ($hasImages && !$imageRestCovered && $reducedSamples === null) {
       throw new InvalidArgumentException("Effect {$id} image sequence has no authored rest presentation.");
     }
-    if ($stage !== null && !$stageRestCovered && $reducedSamples === null && !($forStage && $tracks === [])) {
+    foreach ($stage?->data['arenaLightingTracks'] ?? [] as $idToLight) {
+      if (!isset($stageImageTrackIds[$idToLight])) {
+        throw new InvalidArgumentException("stage.arenaLightingTracks requires a stage image track: {$idToLight}.");
+      }
+    }
+    if ($stage !== null && !$stageRestCovered && $reducedSamples === null && !isset($stage->data['arenaBackdrops'])
+      && !($forStage && $tracks === [])) {
       throw new InvalidArgumentException('Cinematic stage needs image content at its safe reduced-motion frame.');
     }
     $cues = $data['cues'] ?? [];
@@ -569,6 +581,14 @@ final class EffectTimelineValidator
     return $size;
   }
 
+  /** Whether an authored track draws images on the graphical stage and can receive arena lighting. */
+  public static function isStageImageTrack(mixed $track): bool
+  {
+    return is_array($track) && ($track['type'] ?? null) === EffectTrackType::IMAGE->value
+      && ($track['anchor'] ?? null) === 'stage'
+      && in_array($track['presentation'] ?? 'all', ['all', EffectPresentation::GRAPHICAL->value], true);
+  }
+
   /** Whether this authored track can own distance-based flight timing. */
   public static function canTimeFlightFromTrack(mixed $track): bool
   {
@@ -656,7 +676,7 @@ final class EffectTimelineValidator
       $pivot = $track['pivot']['x'] ?? .5;
       $tip = $flight['tipX'] ?? null;
       $facing = $track['facing'] ?? null;
-      if ($track['type'] !== 'image' || ($flight['route'] ?? null) !== EffectFlightRoute::STRAIGHT->value
+      if ($track['type'] !== 'image' || !in_array($flight['route'] ?? null, [EffectFlightRoute::STRAIGHT->value, EffectFlightRoute::HORIZONTAL_EXIT->value], true)
         || !in_array($facing, ['east', 'west'], true) || $hasRange || array_key_exists('holdFrame', $flight)
         || (!is_int($pivot) && !is_float($pivot)) || !is_finite((float)$pivot)
         || (!is_int($tip) && !is_float($tip)) || !is_finite((float)$tip) || $tip < 0 || $tip > 1

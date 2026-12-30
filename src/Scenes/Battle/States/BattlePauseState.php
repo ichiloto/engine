@@ -5,6 +5,8 @@ namespace Ichiloto\Engine\Scenes\Battle\States;
 use Ichiloto\Engine\Core\Clocks\RuntimeClock;
 
 use Ichiloto\Engine\Battle\Presentation\BattlePauseMenu;
+use Ichiloto\Engine\Battle\Presentation\BattlePauseSkin;
+use Ichiloto\Engine\Battle\Presentation\BattleArtworkResidency;
 use Ichiloto\Engine\Battle\Presentation\BattleCanvasUiAdapter;
 use Ichiloto\Engine\Battle\Presentation\GraphicalBattlePause;
 use Ichiloto\Engine\Battle\Presentation\PauseAction;
@@ -21,7 +23,9 @@ use Ichiloto\Engine\IO\InputManager;
 use Ichiloto\Engine\Rendering\Presentation\Canvas\CanvasTextLayer;
 use Ichiloto\Engine\Rendering\Presentation\Canvas\PresentationCanvas;
 use Ichiloto\Engine\Rendering\Presentation\RetainedFrame;
+use Ichiloto\Engine\Rendering\Assets\AssetHoldPreparation;
 use Ichiloto\Engine\Rendering\Transport\RendererGridConfig;
+use Ichiloto\Engine\Rendering\Transport\RendererSessionConfig;
 use Ichiloto\Engine\Scenes\SceneStateContext;
 use Ichiloto\Engine\Scenes\Title\TitleScene;
 use Ichiloto\Engine\Settings\SettingsCatalog;
@@ -45,6 +49,8 @@ class BattlePauseState extends BattleSceneState
   public private(set) ?ConfigMenu $configMenu = null;
   private ?PresentationCanvas $battlefield = null;
   private ?RetainedFrame $retainedBattlefield = null;
+  private ?AssetHoldPreparation $artwork = null;
+  private ?BattlePauseSkin $skin = null;
   private bool $configReturned = false;
   private bool $ownsOverlay = false;
   private bool $ownsConfigLayer = false;
@@ -59,6 +65,29 @@ class BattlePauseState extends BattleSceneState
     $this->retainedBattlefield = $retained;
   }
 
+  public function prepareArtwork(): void
+  {
+    $runtime = $this->scene->getGame()->getRendererRuntime();
+    $this->skin = $skin = $this->scene->pauseSkin;
+    if ($this->battlefield === null || $skin === null || $runtime === null) { return; }
+    try {
+      GraphicalBattlePause::preflight($skin, $runtime->getAssetRoot(), $this->battlefield->images);
+    } catch (Throwable $failure) {
+      if ($runtime->supports(RendererSessionConfig::ASSET_HOLDS)) { throw $failure; }
+      $this->scene->presentationFallbacks->report(
+        'Pause artwork unavailable; retaining the default pause menu: ' . $failure->getMessage(), $failure);
+      $this->skin = null;
+      return;
+    }
+    $this->artwork = BattleArtworkResidency::prepareSkin($runtime, $skin->getAssetPaths(),
+      $this->scene->getBattleResourceRequests());
+  }
+
+  public function canPresentFrame(): bool
+  {
+    return BattleArtworkResidency::pollReadiness($this->artwork, 'Pause');
+  }
+
   public function restoreRetainedFrame(): void
   {
     if ($this->retainedBattlefield !== null) {
@@ -69,7 +98,7 @@ class BattlePauseState extends BattleSceneState
   public function hasOwnedResources(): bool
   {
     return $this->menu !== null || $this->configMenu !== null || $this->battlefield !== null
-      || $this->ownsOverlay || $this->ownsConfigLayer;
+      || $this->artwork !== null || $this->ownsOverlay || $this->ownsConfigLayer;
   }
 
   /**
@@ -78,6 +107,7 @@ class BattlePauseState extends BattleSceneState
   public function execute(?SceneStateContext $context = null): void
   {
     if (!$this->ownsInput()) { return; }
+    if (!$this->canPresentFrame()) { InputManager::resetState(true); return; }
     if ($this->configMenu !== null) {
       $this->drawConfig(fn() => $this->configMenu?->update());
       if ($this->configReturned) { $this->returnFromConfig(); }
@@ -85,6 +115,12 @@ class BattlePauseState extends BattleSceneState
     }
     $menu = $this->menu;
     if ($menu === null) { return; }
+    if ($menu->isClosed()) {
+      $menu->open();
+      InputManager::resetState(true);
+      $this->render();
+      return;
+    }
     $menu->reducedMotion = Accessibility::prefersReducedMotion();
     $ready = $menu->isReady();
     $action = $menu->tick();
@@ -118,9 +154,11 @@ class BattlePauseState extends BattleSceneState
   public function enter(): void
   {
     $this->menu = $this->createMenu();
-    $this->menu->open();
     InputManager::resetState(true);
-    $this->render();
+    if ($this->canPresentFrame()) {
+      $this->menu->open();
+      $this->render();
+    }
   }
 
   protected function createMenu(): BattlePauseMenu { return new BattlePauseMenu(Accessibility::prefersReducedMotion()); }
@@ -137,6 +175,9 @@ class BattlePauseState extends BattleSceneState
     $this->configReturned = false;
     $this->battlefield = null;
     $this->retainedBattlefield = null;
+    $this->artwork?->release();
+    $this->artwork = null;
+    $this->skin = null;
     $this->scene->getGame()->getRendererRuntime()?->assetHolds->releaseOwner($this);
     try {
       $this->releaseConfigLayer();
@@ -196,12 +237,13 @@ class BattlePauseState extends BattleSceneState
   {
     $field = $this->battlefield;
     if ($field === null || $this->menu === null) { return null; }
+    if (!$this->canPresentFrame()) { return $field; }
     if ($this->configMenu !== null) {
       $config = $this->configCanvas($field);
       if ($config !== null) { return $config; }
     }
-    if ($this->configMenu === null && $this->scene->pauseSkin !== null) {
-      return GraphicalBattlePause::frame($field, $this->scene->pauseSkin, $this->menu,
+    if ($this->configMenu === null && $this->skin !== null) {
+      return GraphicalBattlePause::frame($field, $this->skin, $this->menu,
         $this->scene->getGame()->getRendererRuntime()?->getAssetRoot());
     }
     $columns = get_screen_width();

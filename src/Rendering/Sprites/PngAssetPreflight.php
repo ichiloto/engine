@@ -149,13 +149,40 @@ final class PngAssetPreflight
     if (isset($entry['contentRevision'])) { return ['path' => $path, 'revision' => $entry['contentRevision']]; }
     $span = LatencyTrace::beginSpan();
     try {
-      clearstatcache(true, $path);
-      if (realpath($path) !== $path || ($revision = @hash_file('xxh128', $path)) === false) {
-        throw new RuntimeException('Visible-pixel inspection could not read the current PNG.');
-      }
+      $revision = self::readContentRevision($asset, $path, $entry['version']['header'], $entry['version']['size']);
       if (self::$snapshot !== null) { self::$snapshot[$key]['contentRevision'] = $revision; }
     } finally { LatencyTrace::endSpan('png.content_revision', $span, ['asset' => $asset]); }
     return ['path' => $path, 'revision' => $revision];
+  }
+
+  /** Keep the revision bound to the sheet inspected for this composition, even during replacement. */
+  private static function readContentRevision(string $asset, string $path, string $header, int $length): string
+  {
+    clearstatcache(true, $path);
+    $stream = realpath($path) === $path && is_file($path) ? @fopen($path, 'rb') : false;
+    if ($stream === false) { throw new RuntimeException('Visible-pixel inspection could not read the current PNG.'); }
+    try {
+      if ($length < 24 || $length > self::MAX_FILE_BYTES || (fstat($stream)['size'] ?? null) !== $length) {
+        throw new RuntimeException("PNG asset changed during inspection: {$asset}");
+      }
+      // Stream large sprite sheets without keeping another file-sized copy in memory.
+      $blockSize = 65536;
+      if ($length > 8192) { stream_set_chunk_size($stream, $blockSize); }
+      $hash = hash_init('xxh128');
+      $remaining = $length;
+      while ($remaining > 0) {
+        $bytes = @fread($stream, min($blockSize, $remaining));
+        if ($bytes === false || $bytes === '' || ($remaining === $length && !str_starts_with($bytes, $header))) {
+          throw new RuntimeException("PNG asset changed during inspection: {$asset}");
+        }
+        hash_update($hash, $bytes);
+        $remaining -= strlen($bytes);
+      }
+      if (fread($stream, 1) !== '' || !feof($stream)) {
+        throw new RuntimeException("PNG asset changed during inspection: {$asset}");
+      }
+      return hash_final($hash);
+    } finally { fclose($stream); }
   }
 
   /** Keep generated pixel data tied to the exact encoded revision, even during an external replacement. */

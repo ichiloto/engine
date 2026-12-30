@@ -10,6 +10,7 @@ use Ichiloto\Engine\Battle\Engines\TurnBasedEngines\TurnBasedEngine;
 use Ichiloto\Engine\Battle\Interfaces\BattleEngineContextInterface;
 use Ichiloto\Engine\Entities\Interfaces\CharacterInterface;
 use Ichiloto\Engine\IO\Input;
+use Ichiloto\Engine\IO\InputManager;
 use Ichiloto\Engine\Scenes\SceneStateContext;
 use RuntimeException;
 
@@ -24,6 +25,7 @@ class BattleRunState extends BattleSceneState
    * @var BattleEngineContextInterface|null The battle engine context.
    */
   protected ?BattleEngineContextInterface $battleEngineContext = null;
+  private bool $waitingForFormation = false;
 
   public function suspend(): void
   {
@@ -33,6 +35,7 @@ class BattleRunState extends BattleSceneState
 
   public function resume(): void
   {
+    if ($this->waitingForFormation) { return; }
     $this->ui->resumeTiming();
     if ($this->engine instanceof TurnBasedEngine) { $this->engine->setBattleStateClockSuspended(false); }
   }
@@ -98,6 +101,7 @@ class BattleRunState extends BattleSceneState
     $this->handleActions();
     if ($this->scene->getGame()->hasStopped() || $this->scene->state !== $this
       || $this->scene->getGame()->sceneManager->currentScene !== $this->scene) { return; }
+    if (!$this->canAdvanceFormation()) { return; }
     $this->engine->run($this->battleEngineContext ?? throw new RuntimeException('Battle engine context is not set.'));
 
     if ($this->scene->getGame()->hasStopped() || $this->scene->state !== $this
@@ -105,7 +109,21 @@ class BattleRunState extends BattleSceneState
       return;
     }
 
-    $this->ui->update();
+    if ($this->canAdvanceFormation()) { $this->ui->update(); }
+  }
+
+  private function canAdvanceFormation(): bool
+  {
+    if (!$this->scene->pollFormationArtwork()) {
+      if (!$this->waitingForFormation) { $this->waitingForFormation = true; $this->suspend(); }
+      InputManager::resetState(true);
+      return false;
+    }
+    if (!$this->waitingForFormation) { return true; }
+    $this->waitingForFormation = false;
+    $this->resume();
+    InputManager::resetState(true);
+    return false;
   }
 
   /**

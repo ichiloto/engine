@@ -3,6 +3,8 @@
 namespace Ichiloto\Engine\Battle\UI;
 
 use Ichiloto\Engine\Battle\BattleCommandOption;
+use Ichiloto\Engine\Entities\Inventory\InventoryIcon;
+use Ichiloto\Engine\Entities\Inventory\InventoryItem;
 use Ichiloto\Engine\Battle\Presentation\BattleHudListSnapshot;
 use Ichiloto\Engine\Battle\Presentation\BattleHudRow;
 use Ichiloto\Engine\Core\Interfaces\CanChangeSelection;
@@ -153,6 +155,7 @@ class BattleCommandContextWindow extends Window implements CanFocus, CanChangeSe
       $rows[] = new BattleHudRow(
         $index, $item->label, $this->activeIndex === $index, $this->isAffordable($item),
         $item->description, $item->mpCost, $item->type?->getIconRole(),
+        inventoryIcon: $item->source instanceof InventoryItem ? InventoryIcon::fromItem($item->source) : null,
       );
     }
     [$currentPage, $totalPages] = $this->getPagination();
@@ -273,7 +276,9 @@ class BattleCommandContextWindow extends Window implements CanFocus, CanChangeSe
 
     foreach (array_slice($this->items, $this->scrollOffset, $visibleRowCount, true) as $index => $item) {
       $prefix = $this->activeIndex === $index ? '>' : ' ';
-      $line = TerminalText::padRight("{$prefix} {$item->label}", $availableWidth);
+      $label = $item->source instanceof InventoryItem
+        ? InventoryIcon::fromItem($item->source)->formatLabel($item->label) : $item->label;
+      $line = TerminalText::fit("{$prefix} {$label}", $availableWidth);
 
       if ($this->activeIndex === $index) {
         $line = $this->battleScreen->styleSelectionLine($line, $this->blinkActiveSelection);

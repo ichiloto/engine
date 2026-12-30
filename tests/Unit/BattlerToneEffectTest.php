@@ -1,9 +1,9 @@
 <?php
 
-use Ichiloto\Engine\Animations\Timelines\{EffectTimelineLibrary, EffectPresentation};
-use Ichiloto\Engine\Battle\{BattleReactions, CounterAttackRule};
+use Ichiloto\Engine\Animations\Timelines\{EffectTimelineLibrary, EffectPresentation, EffectTimelineValidator};
+use Ichiloto\Engine\Battle\{BattleReactions, BattleTurnTimings, CounterAttackRule};
 use Ichiloto\Engine\Battle\Actions\AttackAction;
-use Ichiloto\Engine\Battle\Presentation\{BattleConditionEffects, BattleEffectTone};
+use Ichiloto\Engine\Battle\Presentation\{BattleCommandPlayback, BattleCommandTimeline, BattleConditionEffects, BattleEffectTone, BattlePoseRole};
 use Ichiloto\Engine\Entities\{Character, Stats};
 use Ichiloto\Engine\Entities\States\State;
 use Ichiloto\Engine\Entities\Skills\{BasicSkill, SkillCatalog};
@@ -90,4 +90,31 @@ it('refuses malformed or field-owned tone tracks and keeps Terminal content inde
   expect(fn() => $library->compile('screen-tone', $data, true))->toThrow(InvalidArgumentException::class);
   expect(fn() => $library->compile('field-tone', $this->data))->toThrow(InvalidArgumentException::class);
   expect(array_column($library->compile('terminal', $this->data, true, EffectPresentation::TERMINAL)->playbackSegments, 'layer'))->toBe(['glyph']);
+});
+
+it('samples newly authored command tones and independent result tones on their own targets', function () {
+  $data = $this->data;
+  unset($data['playback']);
+  $data['tracks'] = [$data['tracks'][0]];
+  $tone = (new EffectTimelineValidator(''))->compile('shade', $data, forBattle: true);
+  $plan = new BattleCommandTimeline(
+    new BattleTurnTimings(.1, .1, .1, .1, .1, .1, .1), target: $tone);
+  $actor = new Character('Caster', 1, new Stats(currentHp: 100, totalHp: 100));
+  $left = new Character('Left', 1, new Stats(currentHp: 100, totalHp: 100));
+  $right = new Character('Right', 1, new Stats(currentHp: 100, totalHp: 100));
+  $play = new BattleCommandPlayback($plan, $actor, [$left, $right],
+    BattlePoseRole::ATTACK, static fn() => null, static fn() => null);
+  $frame = $plan->getCommandFrameForAuthoredFrame('target', 0);
+  $sample = $play->createPresentationSample($frame);
+  $original = $plan->timeline->playbackSegments;
+  $plan->timeline->playbackSegments = [];
+  expect(BattleEffectTone::getMultipliers($sample, false))->toBe([]);
+  $plan->timeline->playbackSegments = $original;
+  expect(BattleEffectTone::getMultipliers($sample, false))->toBe([spl_object_id($left) => .7, spl_object_id($right) => .7]);
+  $plan->timeline->playbackSegments = [];
+  // Rest drawings belong to the compiled lane and still apply to both subjects.
+  expect(BattleEffectTone::getMultipliers($sample, true))->toBe([spl_object_id($left) => .15, spl_object_id($right) => .15]);
+  $sample->startResultEffect($right, $frame, $tone, EffectPresentation::GRAPHICAL);
+  expect(BattleEffectTone::getMultipliers($sample, false))->toBe([spl_object_id($right) => .7])
+    ->and(BattleEffectTone::getMultipliers($sample, true))->toBe([spl_object_id($left) => .15, spl_object_id($right) => .15 * .15]);
 });

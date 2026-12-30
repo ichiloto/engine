@@ -29,8 +29,15 @@ final class RetainedUpload
     private int $buildingBytes = 0;
     private bool $isFinalChunk = false;
     private int $index = 0;
+    public readonly bool $requiresPresentation;
+    /** @var array<string, scalar|null> */
+    public readonly array $trace;
 
-    /** @param list<array<string, mixed>|RetainedWorldUpload> $operations */
+    /**
+     * @param list<array<string, mixed>|RetainedWorldUpload> $operations
+     * @param array<string, scalar|null> $trace Local diagnostic context, never sent to the renderer.
+     * @param array<string, scalar|null> $previousTrace Drawing still visible during a preload.
+     */
     public function __construct(
         array $operations,
         public readonly int $frame,
@@ -40,7 +47,15 @@ final class RetainedUpload
         public readonly array $values,
         public readonly array $textRows,
         public readonly ?PresentationWorld $world,
+        array $trace = [],
+        array $previousTrace = [],
+        public readonly ?FrameSubmission $submission = null,
     ) {
+        // Outside a reset the receiver commits lease changes on arrival. They
+        // need an acknowledgement but no new display of the previous scene.
+        $this->requiresPresentation = $reset || $includeViewport || $operations === [] || array_any($operations,
+            static fn($op): bool => !is_array($op) || ($op['kind'] ?? null) !== 'asset_hold');
+        $this->trace = $this->requiresPresentation ? $trace : $previousTrace;
         // Removals go first, in their order, then everything else in its order. A receiver checks its
         // limits (text layers, labels) on every staged packet, so a transaction split across packets must
         // never hold what it removes and what it adds at once: each side fits, but both together may not.
@@ -61,7 +76,7 @@ final class RetainedUpload
         return new RendererMessage(RendererMessageType::FRAME, ['frame' => $this->frame,
             'baseGeneration' => $generation, 'generation' => $generation + 1,
             'reset' => $this->reset && $this->index === 0,
-            'present' => $this->isFinalChunk, 'operations' => $this->chunk,
+            'present' => $this->isFinalChunk && $this->requiresPresentation, 'operations' => $this->chunk,
             ...($this->isFinalChunk && $this->includeViewport ? ['viewport' => $this->viewport] : [])],
             RendererProtocolVersion::V2);
     }

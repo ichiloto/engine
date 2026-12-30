@@ -133,3 +133,21 @@ it('maintains the shared cache budget through nested batches and interrupted wor
   expect(glob($root . '/*.json'))->toHaveCount(2048)
     ->and($cache->find('/synthetic/17.png', 'current', null, 1, 1))->toBe($facts);
 });
+
+it('keeps maximum-size solid rows within the existing record bound and refuses malformed rows', function () {
+  $root = createTestDirectory('png-solid-rows-cache');
+  $cache = new PngAssetFactsCache($root);
+  $extent = \Ichiloto\Engine\Rendering\Sprites\PngAssetPreflight::MAX_DIMENSION;
+  $facts = ['version' => 'current', 'pixels' => [0, 0, $extent, $extent],
+    'edge' => array_fill(0, $extent, $extent - 1), 'solidRows' => []];
+  for ($y = 0; $y < $extent; $y++) { $facts['solidRows'][] = [$y, $extent - 1, $extent]; }
+  $path = '/synthetic/maximum.png';
+  $cache->store($path, 'current', null, $extent, $extent, $facts);
+  expect($cache->find($path, 'current', null, $extent, $extent, withSolidRows: true))->toBe($facts)
+    ->and($cache->find($path, 'current', null, $extent, $extent))->toBeNull();
+  $file = glob($root . '/*.json')[0];
+  $record = json_decode(file_get_contents($file), true, flags: JSON_THROW_ON_ERROR);
+  $record['solidRows'][1] = [$extent, -1, $extent + 1];
+  file_put_contents($file, json_encode($record, JSON_THROW_ON_ERROR));
+  expect($cache->find($path, 'current', null, $extent, $extent, withSolidRows: true))->toBeNull();
+});

@@ -16,21 +16,32 @@ final class CanvasFrameBudget
    */
   public static function getCanvases(array $canvases): array
   {
+    return array_column(self::getDrawnInstances($canvases), 0);
+  }
+
+  /** A child can appear more than once at different cumulative scales.
+   * @param list<PresentationCanvas> $canvases
+   * @return list<array{PresentationCanvas, float}>
+   */
+  public static function getDrawnInstances(array $canvases): array
+  {
     if (!array_is_list($canvases) || count($canvases) > 1025) {
       throw new InvalidArgumentException('Canvas frame roots require a list of at most 1025 canvases.');
     }
-    $pending = array_map(static fn($canvas) => [$canvas, 0], array_reverse($canvases));
+    $pending = array_map(static fn($canvas) => [$canvas, 0, 1.0], array_reverse($canvases));
     $result = [];
     $groups = 0;
     while ($pending !== []) {
-      [$canvas, $depth] = array_pop($pending);
+      [$canvas, $depth, $scale] = array_pop($pending);
       if (!$canvas instanceof PresentationCanvas) { throw new InvalidArgumentException('Canvas frame roots require typed canvases.'); }
-      $result[] = $canvas;
+      $result[] = [$canvas, $scale];
       if ($canvas->groups === []) { continue; }
       if ($depth >= CanvasGroup::MAX_DEPTH || ($groups += count($canvas->groups)) > CanvasGroup::MAX_INSTANCES) {
         throw new InvalidArgumentException('Canvas groups exceed 128 instances or eight nested levels.');
       }
-      foreach (array_reverse($canvas->groups) as $group) { $pending[] = [$group->canvas, $depth + 1]; }
+      foreach (array_reverse($canvas->groups) as $group) {
+        $pending[] = [$group->canvas, $depth + 1, $scale * ($group->scale?->factor ?? 1.0)];
+      }
     }
     return $result;
   }

@@ -188,17 +188,21 @@ it('shows only eligible owned items in Sell with the shop sale rate', function (
     ->toContain('Potion', '50.5 G', 'Possession', '3')->not->toContain('Issued', 'Do not sell.');
 });
 
-it('uses one equipment type icon in buying selling checkout and native terminal content', function (bool $selling) {
+it('uses shared icons for equipment and consumables in buying selling checkout and terminal content', function (bool $selling) {
   writeTestPng($this->root . '/Sword.png', 18, 24);
   writeTestPng($this->root . '/Shield.png', 18, 24);
+  writeTestPng($this->root . '/Vial.png', 18, 24);
   $this->theme = new MenuPresentationCatalog($this->root, ['schema' => 'ichiloto.menu/1', 'showInputHints' => false,
-    'icons' => ['weapon.sword' => 'Sword.png', 'slot.shield' => 'Shield.png']]);
+    'icons' => ['weapon.sword' => 'Sword.png', 'slot.shield' => 'Shield.png',
+      'inventory.item.remedy' => 'Vial.png', 'inventory.item.tonic' => 'Vial.png']]);
   $gear = [new Weapon('First weapon', '', 'OLD-A', 5, equipmentType: WeaponType::SWORD, id: 'weapon.first'),
     new Weapon('Second weapon', '', 'OLD-B', 10, equipmentType: WeaponType::SWORD, id: 'weapon.second'),
     new Armor('First shield', '', 'OLD-C', 5, equipmentType: ArmorType::GENERAL_ARMOR,
       semanticSlot: EquipmentSlotType::SHIELD, id: 'shield.first'),
     new Armor('Second shield', '', 'OLD-D', 10, equipmentType: ArmorType::MAGIC_ARMOR,
-      semanticSlot: EquipmentSlotType::SHIELD, id: 'shield.second')];
+      semanticSlot: EquipmentSlotType::SHIELD, id: 'shield.second'),
+    new Item('Remedy', '', '🧪', 5, id: 'item.remedy'),
+    new Item('Tonic', '', '🧪', 10, id: 'item.tonic')];
   $this->state->merchandise = $gear;
   if ($selling) {
     $this->party->addItems(...$gear);
@@ -207,7 +211,7 @@ it('uses one equipment type icon in buying selling checkout and native terminal 
   shopPresentationPress($this->state, KeyCode::ENTER);
   $canvas = ShopMenuPresentation::compose($this->state, $this->theme);
   $images = array_column($canvas->images, null, 'id');
-  foreach (['Sword.png', 'Sword.png', 'Shield.png', 'Shield.png'] as $index => $asset) {
+  foreach (['Sword.png', 'Sword.png', 'Shield.png', 'Shield.png', 'Vial.png', 'Vial.png'] as $index => $asset) {
     $parts = array_filter($images, fn($image) => str_starts_with($image->id, 'shop-items-item-' . $index . '-icon-'));
     expect($parts)->not->toBeEmpty()->and(array_unique(array_column($parts, 'asset')))->toBe([$asset]);
   }
@@ -217,12 +221,12 @@ it('uses one equipment type icon in buying selling checkout and native terminal 
     EquipmentIcon::getTerminalGlyph(EquipmentSlotType::SHIELD) . ' First shield',
     EquipmentIcon::getTerminalGlyph(EquipmentSlotType::SHIELD) . ' Second shield')->not->toContain('OLD-A', 'OLD-B', 'OLD-C', 'OLD-D');
   expect(implode('', Console::snapshot()->rows))->toContain('First weapon', 'Second weapon')->not->toContain('OLD-A', 'OLD-B');
+  $this->state->mainPanel->activeItemIndex = 4;
   shopPresentationPress($this->state, KeyCode::ENTER);
   $checkout = ShopMenuPresentation::compose($this->state, $this->theme);
   $parts = array_filter($checkout->images, fn($image) => str_starts_with($image->id, 'shop-checkout-item-icon-'));
-  expect($parts)->not->toBeEmpty()->and(array_values(array_unique(array_column($parts, 'asset'))))->toBe(['Sword.png'])
-    ->and(implode('', $this->state->mainPanel->getContent()))
-    ->toContain(EquipmentIcon::getTerminalGlyph(WeaponType::SWORD))->not->toContain('OLD-A', 'OLD-B');
+  expect($parts)->not->toBeEmpty()->and(array_values(array_unique(array_column($parts, 'asset'))))->toBe(['Vial.png'])
+    ->and(implode('', $this->state->mainPanel->getContent()))->toContain('🧪 Remedy');
 })->with([false, true]);
 
 it('keeps terminal shop prices and icon gaps cell-aligned through selection changes', function (WeaponType $type) {
@@ -236,10 +240,11 @@ it('keeps terminal shop prices and icon gaps cell-aligned through selection chan
       expect(count($cells))->toBe($panel->getContentWidth())
         ->and(TerminalText::stripAnsi(implode('', array_slice($cells, 40, 10))))->toBe('     101 G');
     }
-    $cells = NormalizedRow::fromText($panel->getContent()[1])->cells;
-    $iconWidth = TerminalText::displayWidth(EquipmentIcon::getTerminalGlyph($type));
-    expect(TerminalText::stripAnsi($cells[3 + $iconWidth]))->toBe(' ')
-      ->and(TerminalText::stripAnsi($cells[4 + $iconWidth]))->toBe('F');
+    $items = array_map(static fn(string $row) => NormalizedRow::fromText($row)->cells, $panel->getContent());
+    expect(TerminalText::stripAnsi($items[0][5]))->toBe(' ')
+      ->and(TerminalText::stripAnsi($items[1][5]))->toBe(' ')
+      ->and(TerminalText::stripAnsi($items[0][6]))->toBe('O')
+      ->and(TerminalText::stripAnsi($items[1][6]))->toBe('F');
   }
 })->with([WeaponType::SWORD, WeaponType::DAGGER, WeaponType::STAFF, WeaponType::FLAIL, WeaponType::WHIP]);
 
@@ -715,3 +720,18 @@ it('shows each eligible member’s main-stat mark while browsing and keeps detai
     ->and(TerminalText::stripAnsi(implode("\n", $this->state->detailPanel->getContent())))->toContain('Compare')
     ->and(serialize($this->party))->toBe($before);
 });
+
+it('fits inventory symbols in the shop grid independently of their terminal width', function (string $symbol, string $expected) {
+  $this->state->merchandise = [new Item('Token', '', $symbol, 10, id: 'item.token')];
+  shopPresentationPress($this->state, KeyCode::ENTER);
+  $canvas = ShopMenuPresentation::compose($this->state, $this->theme);
+  $art = array_column($canvas->textLayers, null, 'id')['shop-items-item-0-icon'];
+  expect($art->runs[0]->text)->toBe($expected)
+    ->and($art->grid->columns)->toBeGreaterThanOrEqual(mb_strlen($expected))
+    ->and($this->state->merchandise[0]->icon)->toBe($symbol);
+})->with([
+  'combining accent' => ["e\u{0301}", "e\u{0301}"],
+  'keycap' => ["1\u{FE0F}\u{20E3}", '◇'],
+  'two ordinary characters' => ['o~', 'o~'],
+  'wide symbol' => ['🧪', '🧪'],
+]);

@@ -38,7 +38,7 @@ final class GraphicalBattleConditions
 
   /** @param array<int, CharacterInterface> $battlers Only currently presented battlers.
    * @param array<int, CanvasRectangle> $bounds Each battler's drawn body; badges attach to its head.
-   * @param array<int, CanvasRectangle> $cursorBodies Stable bodies for undrawn cursor reservations during commands.
+   * @param array<int, CanvasRectangle|(\Closure(): CanvasRectangle)> $cursorBodies Resting poses for neighbouring cursor reservations.
    * @param list<CanvasRectangle> $drawnCursors Envelopes of actual cursors this frame.
    * @param array<int, float> $recoilClearance Horizontal room for a recipient's recoil.
    */

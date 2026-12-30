@@ -1,5 +1,12 @@
 <?php
 
+use Ichiloto\Engine\Core\Vector2;
+use Ichiloto\Engine\Cutscenes\Cinematics\CinematicController;
+use Ichiloto\Engine\Cutscenes\Cinematics\CinematicDefinition;
+use Ichiloto\Engine\Cutscenes\Cinematics\CinematicFramingDefinition;
+use Ichiloto\Engine\Cutscenes\Cinematics\CinematicStageManager;
+use Ichiloto\Engine\Cutscenes\Cinematics\DialogueCameraFraming;
+use Ichiloto\Engine\Cutscenes\Cinematics\StagedActor;
 use Ichiloto\Engine\Cutscenes\Cinematics\CinematicPresentationManager;
 use Ichiloto\Engine\Cutscenes\Cinematics\CinematicTextSurface;
 use Ichiloto\Engine\Cutscenes\Cinematics\TimedPresentationOperation;
@@ -220,3 +227,44 @@ it('reports Terminal protection from the actual timed window independent of grap
     expect($after)->toEqual($before)->and($after->height)->toBeGreaterThan(0)
         ->and($after->y)->toBe(0.0);
 });
+
+it('returns timed text clearance when the overlay closes', function (bool $explicit) {
+    $controller = new CinematicController($this->scene);
+    $definition = CinematicDefinition::fromArrays(
+        ['id' => 'timed-framing', 'name' => 'Timed framing'], []);
+    new ReflectionProperty($controller, 'active')->setValue($controller, $definition);
+    new ReflectionProperty($controller, 'framingDefinition')->setValue($controller,
+        new CinematicFramingDefinition());
+    new ReflectionProperty(GameScene::class, 'cinematicController')->setValue($this->scene, $controller);
+    $stage = new CinematicStageManager($this->scene);
+    new ReflectionProperty(GameScene::class, 'cinematicStage')->setValue($this->scene, $stage);
+    $actors = new ReflectionProperty($stage, 'actors');
+    $makeActor = static fn(string $id, int $row) => new StagedActor(
+        $id, ['@'], new Vector2(12, $row));
+    $actors->setValue($stage, ['lead' => $makeActor('lead', 3), 'companion' => $makeActor('companion', 4)]);
+    $grid = $this->scene->getPresentationContext()->grid;
+    new ReflectionProperty(GameScene::class, 'fieldViewport')->setValue($this->scene, new FieldViewport($grid));
+    if ($explicit) {
+        $controller->beginFramingPhase([
+            ['kind' => 'staged_actor', 'id' => 'lead'],
+            ['kind' => 'staged_actor', 'id' => 'companion'],
+        ], 'main');
+    }
+
+    $framing = new DialogueCameraFraming($this->scene);
+    $this->presentation->showOverlay('title_card', 'A short introduction.');
+    $framing->update();
+    expect($this->scene->camera->isFramed)->toBeTrue()->and($framing->diagnostic)->toBeNull();
+
+    $this->presentation->clearOverlay();
+    if ($explicit) {
+        // The characters now spread out into space formerly reserved for the title.
+        $actors->setValue($stage, ['lead' => $makeActor('lead', 3), 'companion' => $makeActor('companion', 11)]);
+    }
+    $framing->update();
+    expect($this->scene->camera->isFramed)->toBe($explicit)->and($framing->diagnostic)->toBeNull();
+
+    $this->presentation->showOverlay('title_card', 'Terminal only.', surface: CinematicTextSurface::TERMINAL);
+    $framing->update();
+    expect($this->scene->camera->isFramed)->toBe($explicit)->and($framing->diagnostic)->toBeNull();
+})->with(['automatic reading frame' => false, 'authored subject scope' => true]);

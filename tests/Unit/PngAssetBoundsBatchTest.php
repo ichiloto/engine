@@ -43,10 +43,6 @@ it('decodes each missing sheet once, releases it before the next, and rereads re
   $source = dirname(__DIR__, 2) . '/src';
   $program = <<<'CODE'
 namespace Ichiloto\Engine\Rendering\Sprites {
-  function hash_file(string $algorithm, string $path): string|false {
-    $GLOBALS['revisionReads']++;
-    return \hash_file($algorithm, $path);
-  }
   function imagecreatefromstring(string $bytes): \GdImage|false {
     $GLOBALS['decodeCount']++;
     $live = count(array_filter($GLOBALS['decodedRefs'], static fn($ref) => $ref->get() !== null));
@@ -64,6 +60,9 @@ namespace {
     new \Ichiloto\Engine\Rendering\Sprites\PngAssetFactsCache($root . '/generated'));
 
   $GLOBALS['revisionReads'] = $GLOBALS['decodeCount'] = $GLOBALS['maxOtherLive'] = 0; $GLOBALS['decodedRefs'] = [];
+  \Ichiloto\Engine\Diagnostics\LatencyTrace::configure(static function (array $record): void {
+    if ($record['stage'] === 'png.content_revision') { $GLOBALS['revisionReads']++; }
+  });
   $write = static function (string $path, int $inset): void {
     $sheet = imagecreate(96, 16);
     $clear = imagecolorallocate($sheet, 0, 0, 0); imagecolortransparent($sheet, $clear);
@@ -302,4 +301,83 @@ it('invalidates a prepared presentation when a source image changes without resi
   rename($root . '/next.png', $root . '/base.png');
   expect($preflight::inspect($root, 'base.png'))->toBe(['width' => 8, 'height' => 4])
     ->and($preflight::hasReadVersions($root, $versions))->toBeFalse();
+});
+
+it('projects prepared solid rows through crops, flips and clipping using canvas pixels', function () {
+  if (!function_exists('imagecreatefrompng')) { $this->markTestSkipped('Optional GD PNG inspection is unavailable.'); }
+  $root = createTestDirectory('sprite-solid-rows');
+  $sheet = imagecreatetruecolor(8, 5);
+  imagealphablending($sheet, false); imagesavealpha($sheet, true);
+  imagefill($sheet, 0, 0, 0x7f000000);
+  imagesetpixel($sheet, 2, 1, 0x00558899);
+  imagesetpixel($sheet, 4, 1, 0x00558899);
+  imagesetpixel($sheet, 3, 2, 0x7e558899);
+  imagesetpixel($sheet, 5, 3, 0x00558899);
+  imagepng($sheet, $root . '/sheet.png');
+  PngAssetBounds::setFactsCache(new \Ichiloto\Engine\Rendering\Sprites\PngAssetFactsCache($root . '/generated'));
+  $crop = new SpriteSourceRect(2, 1, 4, 3);
+  $images = [
+    new CanvasImage('placed', 'sheet.png', new CanvasRectangle(10.25, 20.25, 8, 6),
+      sourceRect: $crop, clipRect: new CanvasRectangle(11, 20, 6, 6)),
+    new CanvasImage('flipped', 'sheet.png', new CanvasRectangle(30.25, 40.25, 4, 3),
+      sourceRect: $crop, flipX: true, flipY: true),
+    new CanvasImage('hidden', 'sheet.png', new CanvasRectangle(0, 0, 4, 3), sourceRect: $crop, opacity: 0),
+    new CanvasImage('turned', 'sheet.png', new CanvasRectangle(0, 0, 4, 3),
+      sourceRect: $crop, rotation: 90, pivot: new PresentationSpritePivot(.5, .5)),
+  ];
+  $results = PngAssetBounds::getSolidRowsForImages($root, $images);
+  expect($results[0])->toBe(['rows' => [20 => [11, 15], 21 => [11, 15], 24 => [16, 16], 25 => [16, 16]], 'diagnostic' => null])
+    ->and($results[1])->toBe(['rows' => [40 => [30, 30], 42 => [31, 33]], 'diagnostic' => null])
+    ->and($results[2])->toBe(['rows' => [], 'diagnostic' => null])
+    ->and($results[3]['diagnostic'])->toContain('axis-aligned')
+    ->and(PngAssetBounds::getVisibleBoundsForImages($root, [$images[3]])[0]['diagnostic'])->toBeNull();
+});
+
+it('prepares solid rows in the battle artwork worker and invalidates them after source replacement', function () {
+  if (!function_exists('imagecreatefrompng') || !function_exists('proc_open')) {
+    $this->markTestSkipped('GD and child PHP are needed to check artwork preparation.');
+  }
+  $root = createTestDirectory('sprite-solid-row-worker');
+  $write = static function (int $x) use ($root): void {
+    $sheet = imagecreatetruecolor(8, 5);
+    imagealphablending($sheet, false); imagesavealpha($sheet, true);
+    imagefill($sheet, 0, 0, 0x7f000000);
+    imagesetpixel($sheet, $x, 3, 0x00558899);
+    imagepng($sheet, $root . '/new.png');
+    rename($root . '/new.png', $root . '/sheet.png');
+  };
+  $write(2);
+  $store = new \Ichiloto\Engine\Rendering\Sprites\PngAssetFactsCache($root . '/generated');
+  PngAssetBounds::setFactsCache($store);
+  $art = new \Ichiloto\Engine\Battle\Presentation\BattlerArtwork('sheet.png', 8, 5, 4, 4);
+  $base = new \Ichiloto\Engine\Battle\Presentation\BattleArtworkFacts($root);
+  $plan = new \Ichiloto\Engine\Battle\Presentation\BattleArtworkFacts($root, withSolidRows: true);
+  $base->addArtwork($art);
+  $plan->addArtwork($art);
+  $base->prepare();
+  expect($base->hasCurrentFacts(memoryOnly: true))->toBeTrue()->and($plan->hasCurrentFacts())->toBeFalse();
+
+  $worker = $plan->startPreparation();
+  try {
+    $deadline = hrtime(true) + 8_000_000_000;
+    while (!$worker->poll()) {
+      if (hrtime(true) > $deadline) { throw new RuntimeException('Artwork worker exceeded fixture deadline.'); }
+      usleep(5000);
+    }
+  } finally { $worker->cancel(); }
+  expect($plan->hasCurrentFacts(memoryOnly: true))->toBeFalse();
+  expect($plan->hydrate(0, 0))->toBe(1)->and($plan->hasCurrentFacts(memoryOnly: true))->toBeTrue();
+  $images = $plan->getImages();
+  $records = [];
+  \Ichiloto\Engine\Diagnostics\LatencyTrace::configure(static function (array $record) use (&$records): void {
+    $records[] = $record['stage'];
+  });
+  try {
+    expect(PngAssetBounds::getSolidRowsForImages($root, $images)[0]['rows'])->toBe([3 => [2, 2]])
+      ->and($records)->toBe(['png.content_revision']);
+  } finally { \Ichiloto\Engine\Diagnostics\LatencyTrace::configure(); }
+  $write(6);
+  expect($plan->hasCurrentFacts())->toBeFalse();
+  $plan->prepare();
+  expect(PngAssetBounds::getSolidRowsForImages($root, $images)[0]['rows'])->toBe([3 => [6, 6]]);
 });

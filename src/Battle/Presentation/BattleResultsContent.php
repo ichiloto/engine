@@ -54,17 +54,24 @@ final class BattleResultsContent
     return array_slice($rows, $page * 4, 4);
   }
 
+  public static function hasItemIcons(BattleRewards $rewards): bool
+  {
+    return $rewards->items !== [] && array_all($rewards->items, static fn(array $item): bool => isset($item['icon']));
+  }
+
   public static function itemLines(BattleRewards $rewards): array
   {
     $lines = [];
+    $hasIcons = self::hasItemIcons($rewards);
     foreach ($rewards->items as $item) {
       $quantity = 'x' . $item['quantity'];
-      $width = max(1, 31 - mb_strlen($quantity) - 1);
+      $width = max(1, 31 - mb_strlen($quantity) - ($hasIcons ? 3 : 1));
       foreach (self::wrap($item['name'], $width) as $part => $label) {
-        $lines[] = ['name' => $label, 'quantity' => $part === 0 ? $quantity : '', 'continued' => $part > 0];
+        $lines[] = ['name' => $label, 'quantity' => $part === 0 ? $quantity : '', 'continued' => $part > 0,
+          'icon' => $hasIcons && $part === 0 ? $item['icon'] : null];
       }
       if (isset($item['received']) && $item['received'] !== $item['quantity']) {
-        foreach (self::wrap('Retained: ' . $item['received'] . ' of ' . $item['quantity'], 29) as $label) {
+        foreach (self::wrap('Retained: ' . $item['received'] . ' of ' . $item['quantity'], $hasIcons ? 27 : 29) as $label) {
           $lines[] = ['name' => $label, 'quantity' => '', 'continued' => true];
         }
       }

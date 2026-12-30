@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Ichiloto\Engine\UI\Presentation;
 
 use Ichiloto\Engine\Entities\Inventory\EquipmentIcon;
+use Ichiloto\Engine\Entities\Inventory\InventoryIcon;
 use Ichiloto\Engine\IO\Console\TerminalText;
 
 use Ichiloto\Engine\Rendering\Presentation\Canvas\CanvasImage;
@@ -125,9 +126,8 @@ final class MenuRowPainter
         new CanvasRectangle($bounds->x + $metrics->padding, $bounds->y + ($bounds->height - $metrics->iconHeight) / 2,
           $metrics->iconWidth, $metrics->iconHeight), $this->contentLayer, $bounds));
     }
-    elseif (($type = EquipmentIcon::resolveType($row->icon)) !== null) {
-      $glyph = EquipmentIcon::getTerminalGlyph($type);
-      $cells = TerminalText::displayWidth($glyph);
+    elseif (($glyph = self::getIconGlyph($row)) !== null) {
+      $cells = max(mb_strlen($glyph, 'UTF-8'), TerminalText::displayWidth($glyph));
       $cellWidth = max(1, min($layout->cellWidth, (int)floor($metrics->iconWidth / $cells)));
       $cellHeight = max(1, (int)floor(min($layout->cellHeight, $metrics->iconHeight)));
       $this->text[] = new CanvasTextLayer($id . '-icon', $this->contentLayer,
@@ -152,7 +152,14 @@ final class MenuRowPainter
 
   public static function canShowIcon(MenuRow $row, ?MenuIconRegistry $icons): bool
   {
-    return $icons?->asset($row->icon) !== null || EquipmentIcon::resolveType($row->icon) !== null;
+    return $icons?->asset($row->icon) !== null || self::getIconGlyph($row) !== null;
+  }
+
+  private static function getIconGlyph(MenuRow $row): ?string
+  {
+    if ($row->icon instanceof InventoryIcon) { return $row->icon->gridGlyph; }
+    $type = EquipmentIcon::resolveType($row->icon);
+    return $type === null ? null : EquipmentIcon::getTerminalGlyph($type);
   }
 
   private function treatment(string $id, MenuRow $row, MenuRowSkin $skin, string $role, CanvasRectangle $bounds, int $layer): bool

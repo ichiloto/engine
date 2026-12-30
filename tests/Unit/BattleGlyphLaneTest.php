@@ -118,3 +118,17 @@ it('clips an entire wide head cell and never leaves a continuation half at the e
   $clipped=TerminalBattleGlyphLane::compose($snapshot,$payload,null,1,1,5,8);
   expect(implode('',array_column($clipped,'text')))->not->toContain('界');
 });
+
+it('keeps a chosen horizontal lane on the caster row to either edge', function (int $x) {
+  $data = glyphLaneFixture();
+  $data['tracks'][0]['route'] = 'horizontal-exit';
+  $effect = (new EffectTimelineValidator(''))->compile('level', $data, true, EffectPresentation::TERMINAL);
+  $payload = $effect->playbackSegments[0]['drawCommands'][0]['payload'];
+  $snapshot = new TerminalBattleLaneSnapshot(['x' => 20, 'y' => 8], [12 => ['x' => $x, 'y' => 1]], [], true);
+  $draws = TerminalBattleGlyphLane::compose($snapshot, $payload, null, 0, 0, 41, 12);
+  expect(min(array_column($draws, 'y')))->toBe(7)->and(max(array_column($draws, 'y')))->toBe(9)
+    ->and($snapshot->getEndpoint()['y'])->toBe(1);
+  $data['tracks'][0]['route'] = 'bent';
+  expect(fn() => (new EffectTimelineValidator(''))->compile('invalid', $data, true, EffectPresentation::TERMINAL))
+    ->toThrow(InvalidArgumentException::class);
+})->with([10, 30]);

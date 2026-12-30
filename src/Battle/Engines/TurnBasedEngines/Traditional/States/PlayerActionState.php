@@ -18,6 +18,7 @@ use Ichiloto\Engine\Battle\BattleCommandType;
 use Ichiloto\Engine\Battle\BattleCommandOption;
 use Ichiloto\Engine\Battle\EscapePolicy;
 use Ichiloto\Engine\Core\Menu\Interfaces\MenuInterface;
+use Ichiloto\Engine\Diagnostics\LatencyTrace;
 use Ichiloto\Engine\Entities\Character;
 use Ichiloto\Engine\Entities\Enemies\Enemy;
 use Ichiloto\Engine\Entities\Enumerations\ItemScopeNumber;
@@ -363,6 +364,8 @@ class PlayerActionState extends TurnState
     $this->directAttackSelection = false;
     $ui->commandWindow->setAttackAlternative(null);
     $ui->commandWindow->focus();
+    LatencyTrace::record('battle.command.focused',
+      ['battle' => $ui->getBattleConfig()?->entryExecutionId, 'actor' => $this->activeCharacter->name]);
     $this->synchronizeAttackAlternative($context);
     $ui->commandContextWindow->clear();
     $this->offerCommandTutorial($context);

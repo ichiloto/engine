@@ -35,8 +35,10 @@ it('reads the same valid lease operations as the renderer contract without openi
     ->and($request->revision)->toBe($case['operation']['value']['revision'])
     ->and($request->resource->asset)->toBe($case['operation']['value']['asset']);
   // Canonical replay is stable even when the wire explicitly spelled identity defaults.
-  expect(AssetHoldRequest::readOperation($request->createPutOperation())->createPutOperation())
-    ->toEqual($request->createPutOperation());
+  $replayed = AssetHoldRequest::readOperation($request->createPutOperation());
+  expect($replayed->createPutOperation())->toEqual($request->createPutOperation())
+    ->and($replayed->resource->getKey())->toBe($request->resource->getKey())
+    ->and($request->resource->toArray())->not->toHaveKey('key');
 })->with('asset hold valid wire');
 
 it('rejects the renderer contract malformed lease operation with its field diagnostic', function (array $case) {
@@ -57,7 +59,12 @@ it('derives the held pixels from actual image preparation while excluding drawin
     layer: 42, sourceRect: $rect, brightness: .8, flipX: true, bottomFade: $fade);
   $a = AssetHoldRequest::fromCanvasImage('scene:lease', 1, $first);
   $b = AssetHoldRequest::fromCanvasImage('scene:lease', 1, $second);
-  expect($a->toArray())->toEqual($b->toArray())
+  $differentCrop = new AssetHoldResource($first->asset, new SpriteSourceRect(3, 4, 32, 48), $a->resource->base);
+  $differentTreatment = new AssetHoldResource($first->asset, $rect, new AssetHoldBase(brightness: .8, flipX: true));
+  expect($a->resource->getKey())->toBe($b->resource->getKey())
+    ->and($a->resource->getKey())->not->toBe($differentCrop->getKey())
+    ->and($a->resource->getKey())->not->toBe($differentTreatment->getKey())
+    ->and($a->toArray())->toEqual($b->toArray())
     ->and($a->resource->base->brightness)->toBe(.8)->and($a->resource->base->flipX)->toBeTrue()
     ->and($a->resource->base->bottomFade)->toBe($fade)->and($a->resource->sourceRect)->toBe($rect)
     ->and($a->toArray())->not->toHaveKeys(['destination', 'opacity', 'layer']);

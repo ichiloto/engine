@@ -235,6 +235,9 @@ it('records startup failure evidence before cleanup changes child state or exit 
   }
   $failure = end($records);
   expect($failure['pending_bytes'])->toBe($pendingHelloBytes);
+  if ($scenario === 'startup_timeout') {
+    expect($error->reason)->toContain($pendingHelloBytes > 0 ? 'hello still queued' : 'no ready reply');
+  }
   if ($delayLaunchObservation) { expect($pendingHelloBytes)->toBe($helloBytes); }
   if ($running) {
     expect($stages)->toBe([
@@ -322,6 +325,18 @@ it('rejects send before start, double start, and manual lifecycle messages', fun
   foreach ([RendererMessageType::HELLO, RendererMessageType::SHUTDOWN] as $type) {
     expect(fn() => $transport->send(new RendererMessage($type)))->toThrow(RendererTransportException::class);
   }
+});
+
+it('keeps the original deadline through the final startup I/O pass', function () {
+  $transport = makeS2Transport('normal', ['startupTimeout' => 0.5]);
+  LatencyTrace::configure(static function (array $record): void {
+    if ($record['stage'] === 'transport.startup.ready.accepted') {
+      usleep(550000);
+    }
+  });
+  expect(fn() => $transport->start(s2Session()))
+    ->toThrow(RendererStartupException::class, 'ready received but startup did not finish');
+  expect($transport->isRunning())->toBeFalse();
 });
 
 it('preserves ready and key delivered in one startup read', function () {

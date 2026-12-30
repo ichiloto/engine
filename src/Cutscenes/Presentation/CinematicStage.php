@@ -6,6 +6,8 @@ namespace Ichiloto\Engine\Cutscenes\Presentation;
 
 use Ichiloto\Engine\Animations\Timelines\EffectReducedMotionSamples;
 use Ichiloto\Engine\Animations\Timelines\EffectTimelineLibrary;
+use Ichiloto\Engine\Battle\Presentation\BattleArenaSetting;
+use Ichiloto\Engine\Rendering\Sprites\SpriteValidation;
 use InvalidArgumentException;
 
 /** Authored presentation space, never a map, combatant or global field camera. */
@@ -15,9 +17,15 @@ final readonly class CinematicStage
 
   private function __construct(public array $data, public int $restFrame, public int $lengthFrames) {}
 
+  public function requiresBattleArena(): bool
+  {
+    return isset($this->data['arenaBackdrops']) || isset($this->data['arenaLightingTracks']);
+  }
+
   public static function fromArray(array $data, int $lengthFrames, int $restFrame = 0): self
   {
-    self::validateKeys($data, ['canvas', 'startFrame', 'restoreFrame', 'restFrame', 'camera', 'covers', 'subjects', 'background'], 'stage');
+    self::validateKeys($data, ['canvas', 'startFrame', 'restoreFrame', 'restFrame', 'camera', 'covers', 'subjects',
+      'background', 'arenaBackdrops', 'arenaLightingTracks'], 'stage');
     $stageRestFrame = array_key_exists('restFrame', $data) ? $data['restFrame'] : $restFrame;
     $canvas = $data['canvas'] ?? null;
     if (!is_array($canvas) || count($canvas) !== 2 || array_diff(array_keys($canvas), ['width', 'height']) !== []
@@ -96,7 +104,44 @@ final readonly class CinematicStage
       || end($covers)['opacity'] !== 0.0)) {
       throw new InvalidArgumentException('stage.covers needs frame-zero and transparent final-frame keys.');
     }
+    if (array_key_exists('arenaBackdrops', $data)) {
+      $data['arenaBackdrops'] = self::validateArenaBackdrops($data['arenaBackdrops'], $data['startFrame'], $data['restoreFrame']);
+    }
+    if (array_key_exists('arenaLightingTracks', $data)) {
+      $tracks = $data['arenaLightingTracks'];
+      if (!is_array($tracks) || !array_is_list($tracks) || $tracks === [] || count($tracks) > 32
+        || count(array_filter($tracks, is_string(...))) !== count($tracks) || count(array_unique($tracks)) !== count($tracks)) {
+        throw new InvalidArgumentException('stage.arenaLightingTracks requires unique stage image track IDs.');
+      }
+      foreach ($tracks as $track) { self::validateId($track, 'stage.arenaLightingTracks'); }
+    }
     return new self([...$data, 'background' => $background, 'subjects' => $subjects, 'camera' => $camera, 'covers' => $covers], $stageRestFrame, $lengthFrames);
+  }
+
+  /** Hard-cut keys on the normal stage clock. Each family plate is an independent replaceable asset. */
+  private static function validateArenaBackdrops(mixed $value, int $start, int $restore): array
+  {
+    $keys = self::validateKeysOnClock($value, $restore, 'arenaBackdrops');
+    if ($keys === [] || $keys[0]['frame'] !== $start || count($keys) > 32) {
+      throw new InvalidArgumentException('stage.arenaBackdrops needs 1..32 keys, starting on the first active stage frame.');
+    }
+    foreach ($keys as $key) {
+      $path = 'stage.arenaBackdrops[' . $key['id'] . ']';
+      self::validateKeys($key, ['id', 'frame', 'source', 'assets'], $path);
+      $source = is_string($key['source'] ?? null) ? CinematicArenaBackdropSource::tryFrom($key['source']) : null;
+      if ($source === CinematicArenaBackdropSource::ARENA && !array_key_exists('assets', $key)) { continue; }
+      $assets = $key['assets'] ?? null;
+      if ($source !== CinematicArenaBackdropSource::SETTING || !is_array($assets) || $assets === []) {
+        throw new InvalidArgumentException($path . ' needs source arena, or source setting with assets keyed by arena setting.');
+      }
+      foreach ($assets as $setting => $asset) {
+        if (!is_string($setting) || BattleArenaSetting::tryFrom($setting) === null || !is_string($asset)) {
+          throw new InvalidArgumentException($path . '.assets needs asset paths keyed by outdoor, indoor or underground.');
+        }
+        SpriteValidation::validateAssetPath($asset);
+      }
+    }
+    return $keys;
   }
 
   /** Samples the stage at an authored frame using the consumer's motion preference. */

@@ -11,7 +11,8 @@ final readonly class RendererProcessConfig
    */
   public function __construct(
     public array $command,
-    public float $startupTimeout = 5.0,
+    // One deadline covers cold executable loading, window creation and the ready reply.
+    public float $startupTimeout = 15.0,
     public float $shutdownTimeout = 3.0,
     public float $terminationTimeout = 0.25,
     public int $diagnosticBufferBytes = 16384,

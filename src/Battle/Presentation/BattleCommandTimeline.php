@@ -10,7 +10,10 @@ use Ichiloto\Engine\Animations\Animation;
 use Ichiloto\Engine\Animations\SourceEffectAnchor;
 use Ichiloto\Engine\Animations\Timelines\BattleEffectRangeTiming;
 use Ichiloto\Engine\Animations\Timelines\CompiledEffectTimeline;
+use Ichiloto\Engine\Animations\Timelines\EffectMotionScope;
 use Ichiloto\Engine\Animations\Timelines\EffectPresentation;
+use Ichiloto\Engine\Animations\Timelines\EffectSegmentIndex;
+use Ichiloto\Engine\Animations\Timelines\EffectTrackType;
 use Ichiloto\Engine\Animations\Timelines\EffectAnchorLifetime;
 use Ichiloto\Engine\Animations\Timelines\EffectFlightRoute;
 use Ichiloto\Engine\Animations\Timelines\EffectImpactTimingMode;
@@ -34,6 +37,8 @@ final readonly class BattleCommandTimeline
   public CompiledEffectTimeline $timeline;
   /** Announcement is a visibility interval that overlaps summon source/cutscene phases. */
   public array $phases;
+  /** @var array<string, array{start: int, length: int}> Actor windows on a staged target's clock. */
+  public array $targetClockFlashWindows;
   /** @var array<string, int> Reduced-motion inspection frames on the command lane. */
   public array $restFrames;
   /** @var array<string, list<array>> Original rest art, even when pacing skips that frame. */
@@ -52,7 +57,7 @@ final readonly class BattleCommandTimeline
   public array $hitFeedbackFrames;
   /** @var array<string, CinematicStage> Each effect lane owns its own stage and authored clock. */
   private array $cinematicStages;
-  /** @var array<string, list<array>> Unshifted authored segments for each stage. */
+  /** @var array<string, EffectSegmentIndex> Unshifted authored segments for each stage. */
   private array $cinematicSegments;
   /** @var array<string, list<array{frame: int, duration: int, sourceFrame: ?int}>> */
   private array $reducedSamples;
@@ -69,7 +74,8 @@ final readonly class BattleCommandTimeline
 
   public function requiresImagePreparation(): bool
   {
-    return $this->actionPoseOverride !== null || $this->timeline->getImageSources() !== [];
+    return $this->actionPoseOverride !== null || $this->timeline->getImageSources() !== []
+      || array_any($this->cinematicStages, static fn(CinematicStage $stage): bool => isset($stage->data['arenaBackdrops']));
   }
 
   public function requiresGraphicalAnchorCapture(): bool
@@ -91,10 +97,16 @@ final readonly class BattleCommandTimeline
     public ?BattlerPose $actionPoseOverride = null,
     public ?\Ichiloto\Engine\Animations\FlashStepTiming $flashStep = null, int $targetCount = 1,
     ?float $targetImpactSeconds = null,
-    public ActionMovement $movement = ActionMovement::STEP)
+    public ActionMovement $movement = ActionMovement::STEP,
+    ?\Ichiloto\Engine\Animations\FlashStepTiming $targetClockFlashStep = null)
   {
     $targetScale = EffectScale::readValue($targetScale, 'Battle target effect scale');
     $targetImpactSeconds = Animation::readTargetImpactSeconds($targetImpactSeconds);
+    $targetClockFlashStep ??= $flashStep?->useTargetTimelineClock ? $flashStep : null;
+    if ($targetClockFlashStep !== null && (!$targetClockFlashStep->useTargetTimelineClock
+      || $target === null || $resultsOnly || ($source !== null && $sourceEffectAnchor !== SourceEffectAnchor::TARGET))) {
+      throw new InvalidArgumentException('A target-clock flash step requires a target effect and shared source and target timing.');
+    }
     if ($targetImpactSeconds !== null) {
       if ($resultsOnly) { throw new InvalidArgumentException('A result-only command cannot have a target impact delay.'); }
       self::assertSharedTargetImpactOwner($target);
@@ -141,6 +153,7 @@ final readonly class BattleCommandTimeline
       : null;
     $this->rangeTiming = $rangeTiming !== null && $projectedRange >= $rangeTiming->minDistance ? $rangeTiming : null;
     if ($resultsOnly) {
+      $this->targetClockFlashWindows = [];
       $this->flightTiming = null;
       $this->targetContactSequence = $this->terminalContacts = null;
       $this->hitFeedbackFrames = [];
@@ -175,7 +188,9 @@ final readonly class BattleCommandTimeline
       if (!is_array($effect?->defaults['stage'] ?? null)) { continue; }
       $stages[$lane] = CinematicStage::fromArray($effect->defaults['stage'], $effect->defaults['lengthFrames'],
         $effect->defaults['restFrame'] ?? 0);
-      $stageSegments[$lane] = $effect->playbackSegments;
+      // Validate both variants up front, including drawings outside the first sample.
+      foreach ($effect->playbackSegments as $segment) { EffectMotionScope::parse($segment['motion'] ?? 'all'); }
+      $stageSegments[$lane] = new EffectSegmentIndex($effect->playbackSegments);
     }
     if ($sourceEffectAnchor === SourceEffectAnchor::TARGET && isset($stages['source'])) {
       throw new InvalidArgumentException('A target-anchored source effect must use battlefield tracks, not a source cinematic stage.');
@@ -196,6 +211,9 @@ final readonly class BattleCommandTimeline
     $fallbackHitTail = max(0, $targetCount - 1) * $this->fallbackHitSpacing;
     $this->terminalTiming = $this->terminalTarget === null ? null
       : EffectPlaybackTiming::createForBattlePhase($this->terminalTarget, $timings->effectAnimation);
+    $onTargetClock = $targetClockFlashStep !== null;
+    $this->targetClockFlashWindows = $onTargetClock
+      ? $this->getTargetClockFlashWindows($targetClockFlashStep, $target, $targetTiming) : [];
     $terminalContactEffect = isset($target->defaults[TerminalBattleContacts::FIELD]) ? $target : $this->terminalTarget;
     $terminalContactClock = $terminalContactEffect === $target ? $targetTiming : $this->terminalTiming;
     $this->terminalContacts = isset($terminalContactEffect->defaults[TerminalBattleContacts::FIELD])
@@ -208,10 +226,14 @@ final readonly class BattleCommandTimeline
     $poseAnchor = null;
     $poseEnd = null;
     $holdEnd = null;
+    $usesTravelClips = $movementPoses && $movement === ActionMovement::RUN_TO_TARGET && $travel?->isPossible;
     $transition = static fn(?BattlerPose $pose, BattlePoseSequence $sequence, string $phase): array =>
-      $movementPoses && $pose !== null && $pose->getSequenceSeconds($sequence) > 0
+      $usesTravelClips && $pose !== null && $pose->getSequenceSeconds($sequence) > 0
         ? [$phase => $pose->getSequenceSeconds($sequence)] : [];
-    foreach ([...($flashStep === null ? [] : [
+    $phaseDurations = $onTargetClock
+      ? ['announce' => $timings->announcement, 'advance' => 0, 'source' => 0,
+        'target' => $targetTiming->durationSeconds, 'return' => 0, 'finish' => 0]
+      : [...($flashStep === null ? [] : [
         'announce' => $flashStep->guardFrames / $flashStep->fps, 'guard' => $flashStep->guardFrames / $flashStep->fps]),
       ...$transition($movePose, BattlePoseSequence::ENTRY, 'enter-advance'),
       'advance' => $flashStep !== null ? $flashStep->advanceFrames / $flashStep->fps
@@ -236,7 +258,8 @@ final readonly class BattleCommandTimeline
         : ($travel === null ? $timings->stepBack : ($travel->isPossible ? $travel->returnSeconds : 0)),
       ...$transition($returnPose, BattlePoseSequence::EXIT, 'exit-return'),
       'finish' => $flashStep !== null ? $flashStep->settleFrames / $flashStep->fps : $timings->turnOver,
-      ...($overlapEffectTail ? ['effect-tail' => 0] : [])] as $phase => $seconds) {
+      ...($overlapEffectTail ? ['effect-tail' => 0] : [])];
+    foreach ($phaseDurations as $phase => $seconds) {
       if (!is_finite($seconds) || $seconds < 0) {
         throw new InvalidArgumentException('Battle command durations must be finite and non-negative.');
       }
@@ -246,6 +269,7 @@ final readonly class BattleCommandTimeline
       $length = $phase === 'announce' && !$showAnnouncement ? 0
         : max(1, $clock?->getFrameBoundary($clock->totalFrames, self::FPS) ?? (int)ceil($seconds * self::FPS));
       if ($flashStep !== null && in_array($phase, ['source', 'reaction'], true)) { $length = 0; }
+      if ($onTargetClock && !in_array($phase, ['announce', 'target'], true)) { $length = 0; }
       if ($phase === 'reaction') { $length += $fallbackHitTail; }
       if ($phase === 'target') {
         $terminalLength = $this->terminalTiming?->getFrameBoundary($this->terminalTiming->totalFrames, self::FPS) ?? 0;
@@ -276,13 +300,17 @@ final readonly class BattleCommandTimeline
           throw new InvalidArgumentException('Battle action pose synchronization requires a valid target effect frame.');
         }
         $poseAnchor = $cursor + ($syncFrame === null ? 0 : $targetTiming->getFrameBoundary($syncFrame, self::FPS));
-        if ($flashStep !== null) {
+        if ($flashStep !== null && !$onTargetClock) {
           $poseAnchor = $cursor;
-          $holdLength = (int)ceil($flashStep->holdFrames * self::FPS / $flashStep->fps);
+          // A late impact still gets one authored frame on the planted pose.
+          // Return can overlap the effect tail after that exposure.
+          $holdLength = max(
+            (int)ceil($flashStep->holdFrames * self::FPS / $flashStep->fps),
+            $impactOffset + (int)ceil(self::FPS / $flashStep->fps));
           $holdEnd = $cursor + $holdLength;
-          // Preserve the impact and Terminal presentation before letting effects run through the return.
+          // Preserve the Terminal presentation before letting effects run through the return.
           if ($overlapEffectTail) {
-            $length = min($length, max($holdLength, $terminalLength, $impact - $cursor));
+            $length = min($length, max($holdLength, $terminalLength));
           }
         }
         if ($actionPose?->impactFrame !== null) {
@@ -299,10 +327,10 @@ final readonly class BattleCommandTimeline
       if ($phase === 'recovery') { $length = max(0, ($poseEnd ?? $cursor) - $cursor, ($holdEnd ?? $cursor) - $cursor); }
       if ($phase === 'return' && $flashStep !== null) { $poseEnd = $cursor; }
       // Without movement artwork, retain the existing overlapping return/completion timing.
-      if ($phase === 'finish' && $poseEnd !== null) { $length = max($length, $poseEnd - $cursor); }
+      if ($phase === 'finish' && $poseEnd !== null && !$onTargetClock) { $length = max($length, $poseEnd - $cursor); }
       if ($phase === 'effect-tail') { $length = max(0, $effectEnd - $cursor); }
       $phases[$phase] = ['start' => $cursor, 'length' => $length];
-      if ($length > 0 || ($flashStep !== null && $phase === 'source')) {
+      if ($length > 0 || ($flashStep !== null && !$onTargetClock && $phase === 'source')) {
         $cues[] = ['id' => 'command-' . $phase, 'type' => 'commandPhase', 'frame' => $cursor,
           'payload' => ['phase' => $phase]];
       }
@@ -429,16 +457,19 @@ final readonly class BattleCommandTimeline
       }
       // Staged actions and summons start as their callout appears. Reading time
       // owns visibility while each authored lane keeps its own clock.
-      if ($phase !== 'announce' || ($flashStep === null && $this->summon === null && $stages === [])) { $cursor += $length; }
+      if ($phase !== 'announce' || (!$onTargetClock && $flashStep === null && $this->summon === null && $stages === [])) {
+        $cursor += $length;
+      }
     }
-    if (($flashStep !== null || $this->summon !== null || $stages !== []) && $showAnnouncement) {
+    if (($onTargetClock || $flashStep !== null || $this->summon !== null || $stages !== []) && $showAnnouncement) {
       $cues[] = ['id' => 'command-announcement-end', 'type' => 'commandAnnouncementEnd',
         'frame' => min($phases['announce']['start'] + $phases['announce']['length'], $phases['finish']['start']),
         'payload' => []];
     }
     $this->targetContactSequence = $targetContacts;
+    $returnStart = $this->targetClockFlashWindows['return']['start'] ?? $phases['return']['start'];
     if ($targetContacts?->presentsResults && $phases['target']['start']
-      + $targetTiming->getFrameBoundary($targetContacts->lastFrame, self::FPS) >= $phases['return']['start']) {
+      + $targetTiming->getFrameBoundary($targetContacts->lastFrame, self::FPS) >= $returnStart) {
       throw new InvalidArgumentException('Contact results must fit before the command return.');
     }
     $flightTiming = $target?->defaults['flightTiming'] ?? null;
@@ -457,6 +488,14 @@ final readonly class BattleCommandTimeline
       $cues[] = ['id' => 'command-arena-restored', 'type' => 'commandArenaRestored',
         'frame' => $phases['target']['start'] + $targetTiming->getFrameBoundary($this->cinematicStage->data['restoreFrame'], self::FPS),
         'payload' => []];
+    }
+    if ($onTargetClock) {
+      $windows = $this->targetClockFlashWindows;
+      $oneExposure = $targetTiming->getFrameBoundary($target->defaults['effectTiming']['frame'] + 1, self::FPS) - $impact;
+      if ($oneExposure < 1 || $impact < $windows['target']['start'] || $impact + $oneExposure > $windows['return']['start']
+        || $cursor !== $windows['idle']['start'] + $windows['idle']['length']) {
+        throw new InvalidArgumentException('Staged flash step must be planted through the impact exposure and fit the film clock.');
+      }
     }
     if ($fallbackHitTrack !== null && ($detachments[$fallbackHitTrack]['payload']['arrival'] ?? null) !== $impact) {
       throw new InvalidArgumentException('The horizontal exit arrival must own the spaced battle impact.');
@@ -481,16 +520,38 @@ final readonly class BattleCommandTimeline
     $this->hitFeedbackFrames = array_map(fn(int $frame): int =>
       $this->getCommandFrameForAuthoredFrame('target', $frame)
         ?? throw new InvalidArgumentException('Hit feedback must fit the target effect clock.'), $hitFeedback);
-    if ($this->hitFeedbackFrames !== []) {
-      BattleRecordedHitTimeline::readFrames($this->hitFeedbackFrames, $phases['return']['start']);
-    }
     if ($this->hitFeedbackFrames !== [] && ($this->hitFeedbackFrames[0] !== $impact
-      || $this->hitFeedbackFrames[array_key_last($this->hitFeedbackFrames)] >= $phases['return']['start'])) {
+      || $this->hitFeedbackFrames[array_key_last($this->hitFeedbackFrames)] >= $returnStart)) {
       throw new InvalidArgumentException('Hit feedback must begin at the single impact and finish before return.');
+    }
+    if ($this->hitFeedbackFrames !== []) {
+      BattleRecordedHitTimeline::readFrames($this->hitFeedbackFrames, $returnStart);
     }
     $this->timeline = new CompiledEffectTimeline('battle-command', '', fps: self::FPS,
       playbackSegments: $segments, cueSchedule: $cues,
       defaults: ['lengthFrames' => $cursor, 'restFrame' => $cursor - 1]);
+  }
+
+  /** @return array<string, array{start:int, length:int}> */
+  private function getTargetClockFlashWindows(\Ichiloto\Engine\Animations\FlashStepTiming $step,
+    CompiledEffectTimeline $target, EffectPlaybackTiming $timing): array
+  {
+    $durations = ['guard' => $step->guardFrames, 'advance' => $step->advanceFrames,
+      'target' => $step->holdFrames, 'return' => $step->returnFrames, 'idle' => $step->settleFrames];
+    if (!$this->usesArenaImpact || $this->summon !== null || $step->fps !== $target->fps
+      || $target->cadence !== \Ichiloto\Engine\Animations\Timelines\EffectCadence::FIXED
+      || array_sum($durations) !== $timing->totalFrames
+      || isset($target->defaults['rangeTiming']) || isset($target->defaults['flightTiming'])) {
+      throw new InvalidArgumentException('Staged flash step requires one fixed target clock with an arena impact and matching movement frames.');
+    }
+    $windows = [];
+    $frame = 0;
+    foreach ($durations as $name => $length) {
+      $start = $timing->getFrameBoundary($frame, self::FPS);
+      $frame += $length;
+      $windows[$name] = ['start' => $start, 'length' => $timing->getFrameBoundary($frame, self::FPS) - $start];
+    }
+    return $windows;
   }
 
   /** Validate one presentation before assigning resolution to its animation binding. */
@@ -546,17 +607,24 @@ final readonly class BattleCommandTimeline
     return self::getPrefixedTrackId($lane, $trackId);
   }
 
+  private static function getDrawingTrackId(string $lane, array $command): string
+  {
+    return self::getPrefixedTrackId($lane, $command['trackId'] ?? 'track');
+  }
+
   private static function getPrefixedTrackId(string $lane, string $trackId): string
   {
     return $lane . '-' . $trackId;
   }
 
-  /** @return list<array> The active stage's original segments, using the same authored clock as its frame. */
-  public function getCinematicStageSegments(int $frame, bool $reducedMotion = false): array
+  /** @return list<array> Use the stage's sampled content frame for playback, or the entire lane for inspection. */
+  public function getCinematicStageSegments(int $frame, bool $reducedMotion = false, ?int $contentFrame = null): array
   {
     $lane = $this->getActiveCinematicLane($frame);
-    return $lane === null ? [] : \Ichiloto\Engine\Animations\Timelines\EffectMotionScope::filterSegments(
-      $this->cinematicSegments[$lane], $reducedMotion);
+    if ($lane === null) { return []; }
+    $index = $this->cinematicSegments[$lane];
+    return EffectMotionScope::filterSegments(
+      $contentFrame === null ? $index->segments : $index->getActiveSegmentsAt($contentFrame), $reducedMotion);
   }
 
   public function hasReducedMotionSamples(string $lane): bool
@@ -598,6 +666,87 @@ final readonly class BattleCommandTimeline
   public function hasCinematicStages(): bool
   {
     return $this->cinematicStages !== [];
+  }
+
+  /** Visible transitions and drawings as half-open command tick intervals, in playback order.
+   * @return array<int, int> First tick => exclusive end tick.
+   */
+  public function getCinematicTransitionExposures(bool $reducedMotion): array
+  {
+    $exposures = [];
+    foreach ($this->cinematicStages as $lane => $stage) {
+      $restore = $stage->data['restoreFrame'];
+      $drawings = $this->getCinematicDrawingBoundaries($lane, $stage, $reducedMotion);
+      foreach ([$stage->data['startFrame'], $restore - 1, $restore, ...$drawings] as $sample) {
+        $this->recordExposure($exposures, $lane, $sample);
+      }
+    }
+
+    // Colour may cover several drawings. Keep its entrance, final drawing and
+    // return to the field, leaving the intervening motion on its usual clock.
+    foreach ($this->timeline->playbackSegments as $segment) {
+      if ($segment['layer'] !== 'field-color' || !EffectPresentation::GRAPHICAL->acceptsSegment($segment)
+        || EffectMotionScope::filterSegments([$segment], $reducedMotion) === []
+        || !array_any($segment['drawCommands'], static fn(array $draw): bool => $draw['visible'] ?? true)) {
+        continue;
+      }
+      $first = $this->getAuthoredFrameAtCommandFrame('target', $segment['startFrame']);
+      $last = $this->getAuthoredFrameAtCommandFrame('target', $segment['endFrame']);
+      if ($first === null || $last === null) { continue; }
+      foreach ([$first, $last, $last + 1] as $sample) {
+        $this->recordExposure($exposures, 'target', $sample);
+      }
+    }
+    ksort($exposures);
+    return $exposures;
+  }
+
+  /** Protect each visible key once, including the final sample of tracks that finish in the arena.
+   * @return list<int>
+   */
+  private function getCinematicDrawingBoundaries(string $lane, CinematicStage $stage, bool $reducedMotion): array
+  {
+    $index = $this->cinematicSegments[$lane];
+    $first = $stage->data['startFrame'];
+    $restore = $stage->data['restoreFrame'];
+    $keys = $last = [];
+    $record = static function (array $segment, int $start, int $end) use (&$keys, &$last, $first, $restore, $reducedMotion, $lane): void {
+      if ($end < $first || $segment['layer'] !== 'image' || !EffectPresentation::GRAPHICAL->acceptsSegment($segment)
+        || EffectMotionScope::filterSegments([$segment], $reducedMotion) === []) { return; }
+      foreach ($segment['drawCommands'] as $draw) {
+        if (!($draw['visible'] ?? true)) { continue; }
+        $keys[max($start, $first)] = true;
+        if ($end >= $restore) {
+          $id = self::getDrawingTrackId($lane, $draw);
+          $last[$id] = max($last[$id] ?? $end, $end);
+        }
+      }
+    };
+    if ($reducedMotion) {
+      // Only the selected holds are visible. A rest pose has no key changes.
+      foreach ($this->reducedSamples[$lane] ?? [] as $hold) {
+        if ($hold['sourceFrame'] === null) { continue; }
+        foreach ($index->getActiveSegmentsAt($hold['sourceFrame']) as $segment) {
+          $record($segment, $hold['frame'], $hold['frame'] + $hold['duration'] - 1);
+        }
+      }
+    } else {
+      foreach ($index->getLayerSegments(EffectTrackType::IMAGE) as $segment) {
+        $record($segment, $segment['startFrame'], $segment['endFrame']);
+      }
+    }
+    foreach ($last as $end) { $keys[$end] = true; }
+    return array_keys($keys);
+  }
+
+  /** @param array<int, int> $exposures */
+  private function recordExposure(array &$exposures, string $lane, int $sample): void
+  {
+    $start = $this->getCommandFrameForAuthoredFrame($lane, $sample);
+    if ($start === null) { return; }
+    $phase = $this->phases[$this->getPhaseForAuthoredLane($lane)];
+    $end = $this->getCommandFrameForAuthoredFrame($lane, $sample + 1) ?? $phase['start'] + $phase['length'];
+    if ($end > $start) { $exposures[$start] = $end; }
   }
 
   /** First battlefield samples after each exclusive stage, on the existing command clock.
@@ -695,7 +844,7 @@ final readonly class BattleCommandTimeline
     float $scale = EffectScale::DEFAULT): array
   {
     foreach ($segment['drawCommands'] as &$command) {
-      $command['trackId'] = self::getPrefixedTrackId($phase, $command['trackId'] ?? 'track');
+      $command['trackId'] = self::getDrawingTrackId($phase, $command);
       if (!in_array($segment['layer'], ['field-motion', 'field-color'], true)) {
         $command['payload']['anchor'] ??= $effect instanceof SummonCompiledCutscene && $segment['layer'] !== 'image'
           ? 'legacy-screen' : ($phase === 'source' ? 'caster' : 'target');

@@ -193,14 +193,15 @@ it('keeps every item reachable using terminal page slicing and graphical selecti
   expect($panel->activeIndex)->toBe(69)->and($panel->page)->toBe($panel->totalPages);
 });
 
-it('uses shared equipment type icons in inventory artwork and native terminal rows without changing consumables', function () {
+it('uses shared equipment and consumable icons in inventory artwork and native terminal rows', function () {
   writeTestPng($this->root . '/Dagger.png', 18, 24);
   writeTestPng($this->root . '/Head.png', 18, 24);
+  writeTestPng($this->root . '/Vial.png', 18, 24);
   $this->theme = new MenuPresentationCatalog($this->root, ['schema' => 'ichiloto.menu/1', 'showInputHints' => false,
-    'icons' => ['weapon.dagger' => 'Dagger.png', 'slot.head' => 'Head.png']]);
+    'icons' => ['weapon.dagger' => 'Dagger.png', 'slot.head' => 'Head.png', 'inventory.item.ordinary' => 'Vial.png']]);
   $items = [new Weapon('First weapon', '', 'OLD-A', 5, equipmentType: WeaponType::DAGGER, id: 'weapon.first'),
     new Weapon('Second weapon', '', 'OLD-B', 10, equipmentType: WeaponType::DAGGER, id: 'weapon.second'),
-    new Item('Ordinary item', '', 'AUTHORED', 5, id: 'item.ordinary'),
+    new Item('Ordinary item', '', '🧪', 5, id: 'item.ordinary'),
     new Armor('First helmet', '', 'OLD-C', 5, equipmentType: ArmorType::GENERAL_ARMOR,
       semanticSlot: EquipmentSlotType::HEAD, id: 'helmet.first'),
     new Armor('Second helmet', '', 'OLD-D', 10, equipmentType: ArmorType::MAGIC_ARMOR,
@@ -209,17 +210,16 @@ it('uses shared equipment type icons in inventory artwork and native terminal ro
   $this->state->selectionPanel->setItems($items);
   $canvas = ItemMenuPresentation::compose($this->state, $this->theme);
   $images = array_column($canvas->images, null, 'id');
-  foreach ([0 => 'Dagger.png', 1 => 'Dagger.png', 3 => 'Head.png', 4 => 'Head.png'] as $index => $asset) {
+  foreach ([0 => 'Dagger.png', 1 => 'Dagger.png', 2 => 'Vial.png', 3 => 'Head.png', 4 => 'Head.png'] as $index => $asset) {
     $parts = array_filter($images, fn($image) => str_starts_with($image->id, 'items-inventory-item-' . $index . '-icon-'));
     expect($parts)->not->toBeEmpty()->and(array_unique(array_column($parts, 'asset')))->toBe([$asset]);
   }
-  expect($images)->not->toHaveKey('items-inventory-item-2-icon');
   $terminal = implode('', $this->state->selectionPanel->getContent());
   expect($terminal)->toContain(EquipmentIcon::getTerminalGlyph(WeaponType::DAGGER) . ' First weapon',
-    EquipmentIcon::getTerminalGlyph(WeaponType::DAGGER) . ' Second weapon', 'Ordinary item',
+    EquipmentIcon::getTerminalGlyph(WeaponType::DAGGER) . ' Second weapon', '🧪 Ordinary item',
     EquipmentIcon::getTerminalGlyph(EquipmentSlotType::HEAD) . ' First helmet',
     EquipmentIcon::getTerminalGlyph(EquipmentSlotType::HEAD) . ' Second helmet')
-    ->not->toContain('OLD-A', 'OLD-B', 'OLD-C', 'OLD-D')->and($items[2]->icon)->toBe('AUTHORED');
+    ->not->toContain('OLD-A', 'OLD-B', 'OLD-C', 'OLD-D')->and($items[2]->icon)->toBe('🧪');
   $this->state->selectionPanel->render();
   expect(implode('', Console::snapshot()->rows))->toContain('First weapon', 'Second weapon', 'Ordinary item')
     ->not->toContain('OLD-A', 'OLD-B');

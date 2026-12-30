@@ -37,21 +37,20 @@ final class GraphicalBattleGroundSpan
     $tipX = $flipX ? 1 - $tip['x'] : $tip['x']; $tipY = $flipY ? 1 - $tip['y'] : $tip['y'];
     $sourceX = ($tipX - $rearX) * $crop->width; $sourceY = ($tipY - $rearY) * $crop->height;
     $sourceReach = hypot($sourceX, $sourceY);
-    $start = $snapshot->getGroundSpanStart($definition->casterPoint);
-    $end = $snapshot->getGroundSpanEndpoint($recipient);
+    [$start, $end] = $snapshot->resolveGroundSpan($definition, $recipient);
     $dx = $end->x - $start->x; $dy = $end->y - $start->y; $reach = hypot($dx, $dy);
     if ($sourceReach <= 0 || $reach <= 0) {
       throw new InvalidArgumentException('A captured ground span requires distinct source and destination endpoints.');
     }
     $scale = $reach / $sourceReach;
     $angle = atan2($dy, $dx) - atan2($sourceY, $sourceX);
-    if ($definition->orientation === EffectGroundSpanOrientation::UPRIGHT) {
+    if ($definition->orientation !== EffectGroundSpanOrientation::RIGID) {
       $reflectedAngle = atan2($dy, $dx) - atan2($sourceY, -$sourceX);
       if (cos($reflectedAngle) > cos($angle)) {
         $flipX = !$flipX; $rearX = 1 - $rearX; $sourceX = -$sourceX; $angle = $reflectedAngle;
       }
       if (cos($angle) <= PHP_FLOAT_EPSILON * 4) {
-        throw new InvalidArgumentException('groundSpan.orientation upright cannot keep this source top above its bottom at the captured endpoints. Use a compatible source or the explicit rigid orientation.');
+        throw new InvalidArgumentException('groundSpan.orientation ' . $definition->orientation->value . ' cannot keep this source top above its bottom at the captured endpoints. Use a compatible source or the explicit rigid orientation.');
       }
     }
     $cos = cos($angle); $sin = sin($angle);

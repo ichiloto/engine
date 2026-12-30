@@ -652,3 +652,37 @@ it('slices a world upload by its work clock, never by how much real time the mac
     expect($sent(static fn(): int => 0))->toBe(RetainedPresentation::MAX_IN_FLIGHT)
         ->and($busy)->toBeLessThan(RetainedPresentation::MAX_IN_FLIGHT);
 });
+
+it('keeps each delayed frame paired with the composition that is queued', function () {
+    $transport = new FakeRendererTransport();
+    $sender = makeRetainedTestPresentation(new RendererClient($transport));
+    $world = retainedTestWorld(256, 256);
+    $text = new ConsolePresentationChanges(200, 50, true, order: []);
+    $frame = fn(int $x) => $sender->prepareFrame($text,
+        [new PresentationSprite('actor', 'actor.png', $x, 0, 10, 20)], retainedTestViewport($x), $world);
+    $queued = [];
+    \Ichiloto\Engine\Diagnostics\LatencyTrace::configure(static function (array $record) use (&$queued): void {
+        if ($record['stage'] === 'presentation.frame.queued') { $queued[] = $record; }
+    });
+    try {
+        $covered = $frame(0);
+        $next = $frame(1);
+        $uncovered = $frame(2);
+        $subject = ['battle' => 'fixture'];
+        $sender->presentFrame($covered, trace: $subject + ['handoff' => 'hold']);
+        expect($sender->hasPendingUpload())->toBeTrue()->and($queued)->toBe([]);
+        $sender->presentFrame($next, trace: $subject + ['handoff' => 'reveal']);
+        $sender->presentFrame($uncovered, trace: $subject + ['handoff' => null]);
+        finishRetainedTestUpload($sender, $transport,
+            fn() => $sender->presentFrame($uncovered, trace: $subject + ['handoff' => null]));
+
+        $presented = array_values(array_filter($transport->sent, static fn($packet): bool => $packet->payload['present']));
+        expect(array_column($queued, 'composition'))->toBe([
+            $subject + ['handoff' => 'hold', 'drawing_frame' => $queued[0]['frame']],
+            $subject + ['handoff' => null, 'drawing_frame' => $queued[1]['frame']],
+        ])->and(array_column($queued, 'generation'))->toBe(array_map(static fn($packet): int => $packet->payload['generation'], $presented))
+            ->and(array_any($presented, static fn($packet): bool => isset($packet->payload['composition'])))->toBeFalse();
+    } finally {
+        \Ichiloto\Engine\Diagnostics\LatencyTrace::configure();
+    }
+});

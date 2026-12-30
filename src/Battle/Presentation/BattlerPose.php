@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Ichiloto\Engine\Battle\Presentation;
 
+use Generator;
 use Ichiloto\Engine\Animations\Timelines\EffectPlaybackTiming;
 use Ichiloto\Engine\Animations\Timelines\EffectTimelineLibrary;
 use Ichiloto\Engine\Core\Vector2;
@@ -224,14 +225,27 @@ final readonly class BattlerPose
     return array_values(array_unique($cells, SORT_NUMERIC));
   }
 
-  /** Resource planning and time sampling use the same current-file cell geometry. */
-  public function getArtworkForCell(string $assetRoot, int $source): ?BattlerArtwork
+  /**
+   * @param array<int, int> $sources
+   * @return Generator<int, BattlerArtwork|null>
+   */
+  public function getArtworkForCells(string $assetRoot, array $sources): Generator
   {
-    if ($source < 0 || $source >= $this->columns * $this->rows) {
+    if ($sources === []) { return; }
+    $limit = $this->columns * $this->rows;
+    if (array_any($sources, static fn($cell): bool => !is_int($cell) || $cell < 0 || $cell >= $limit)) {
       throw new InvalidArgumentException('A pose source cell must be within its authored grid.');
     }
+    // A replacement sheet takes effect on the next batch, never partway through one.
     $size = PngAssetPreflight::getAvailableSize($assetRoot, $this->asset);
-    return $size === null ? null : $this->createArtworkForCell($source, $size);
+    foreach ($sources as $source) {
+      yield $size === null ? null : $this->createArtworkForCell($source, $size);
+    }
+  }
+
+  public function getArtworkForCell(string $assetRoot, int $source): ?BattlerArtwork
+  {
+    return $this->getArtworkForCells($assetRoot, [$source])->current();
   }
 
   /** @param array{width: int, height: int} $size */

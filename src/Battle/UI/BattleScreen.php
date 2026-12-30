@@ -2,6 +2,7 @@
 
 namespace Ichiloto\Engine\Battle\UI;
 
+use Ichiloto\Engine\Animations\ActionMovement;
 use Ichiloto\Engine\Battle\BattlePacing;
 use Ichiloto\Engine\Battle\Presentation\BattlerPose;
 use Ichiloto\Engine\Battle\Presentation\BattleArtworkPreparation;
@@ -368,29 +369,53 @@ class BattleScreen implements CanRender, CanUpdate
       \Ichiloto\Engine\UI\Accessibility::prefersReducedMotion(), $this->fieldWindow->getPoseElapsedSeconds());
   }
 
-  private ?BattlerPose $focusedPose = null;
+  /** @var list<BattlerPose> */
+  private array $focusedPoses = [];
+  private ?CharacterInterface $focusedActor = null;
+  private bool $focusedLandingRows = false;
   private ?BattleArtworkPreparation $focusedArtwork = null;
 
   /** Transfer the source preparation to the committed command before travel geometry is resolved. */
-  public function takeActionArtworkPreparation(CharacterInterface $actor, ?int $animationId): ?BattleArtworkPreparation
+  public function takeActionArtworkPreparation(CharacterInterface $actor, ?int $animationId,
+    BattlePoseRole $role = BattlePoseRole::ATTACK, ActionMovement $movement = ActionMovement::STEP): ?BattleArtworkPreparation
   {
     $presentation = $this->battleScene->graphicalPresentation ?? null;
-    $pose = $presentation?->getAnimationPose($actor, $animationId);
-    if ($pose !== null && $pose === $this->focusedPose) {
+    $reducedMotion = \Ichiloto\Engine\UI\Accessibility::prefersReducedMotion();
+    $poses = $presentation?->getCommandPoses($actor, $animationId, $role, $movement, $reducedMotion) ?? [];
+    $landingRows = !$reducedMotion && $movement === ActionMovement::FLASH_STEP_PAST_TARGET;
+    if ($this->matchesFocusedArtwork($actor, $poses, $landingRows)) {
       $artwork = $this->focusedArtwork;
-      $this->focusedPose = null;
       $this->focusedArtwork = null;
+      $this->clearFocusedArtwork();
       return $artwork;
     }
     $this->clearFocusedArtwork();
-    return $pose === null ? null : $presentation->prepareActionArtwork($pose);
+    return $poses === [] ? null : $this->prepareSelectedArtwork($actor, $poses, $landingRows);
+  }
+
+  /** @param list<BattlerPose> $poses */
+  private function matchesFocusedArtwork(CharacterInterface $actor, array $poses, bool $landingRows): bool
+  {
+    return $actor === $this->focusedActor && $poses === $this->focusedPoses
+      && $landingRows === $this->focusedLandingRows;
+  }
+
+  /** @param list<BattlerPose> $poses */
+  private function prepareSelectedArtwork(CharacterInterface $actor, array $poses, bool $landingRows): BattleArtworkPreparation
+  {
+    $presentation = $this->battleScene->graphicalPresentation;
+    if ($landingRows) { return $presentation->prepareCommandArtwork($poses, landingActor: $actor); }
+    return $this->battleScene->takeOpeningArtworkPreparation($actor, $poses)
+      ?? $presentation->prepareCommandArtwork($poses);
   }
 
   private function clearFocusedArtwork(): void
   {
     $this->focusedArtwork?->cancel();
     $this->focusedArtwork = null;
-    $this->focusedPose = null;
+    $this->focusedPoses = [];
+    $this->focusedActor = null;
+    $this->focusedLandingRows = false;
   }
 
   /** Called only by the semantic selection owner; no drawing path discovers or loads future actions. */
@@ -406,17 +431,25 @@ class BattleScreen implements CanRender, CanUpdate
     $this->getActionPrefetch($runtime)->selectResources($effects->getActionSelectionKey($actor, $action, $reducedMotion),
       function () use ($effects, $actor, $action, $reducedMotion): array {
         $presentation = $this->battleScene->graphicalPresentation;
-        $pose = $presentation->getAnimationPose($actor, $effects->getActionAnimationId($actor, $action));
-        if ($pose !== $this->focusedPose) {
+        $animation = $effects->getActionAnimationForPreparation($actor, $action);
+        $poses = $presentation->getCommandPoses($actor, $animation?->id, BattlePoseRole::getForAction($action),
+          $animation?->movement ?? ActionMovement::STEP, $reducedMotion);
+        $landingRows = !$reducedMotion && $animation?->movement === ActionMovement::FLASH_STEP_PAST_TARGET;
+        if (!$this->matchesFocusedArtwork($actor, $poses, $landingRows)) {
           $this->clearFocusedArtwork();
-          if ($pose !== null) {
-            $this->focusedPose = $pose;
-            $this->focusedArtwork = $presentation->prepareActionArtwork($pose);
+          if ($poses !== []) {
+            $this->focusedPoses = $poses;
+            $this->focusedActor = $actor;
+            $this->focusedLandingRows = $landingRows;
+            $this->focusedArtwork = $this->prepareSelectedArtwork($actor, $poses, $landingRows);
             $this->focusedArtwork->poll();
           }
         }
-        return array_replace($effects->collectActionPrefetchResources($actor, $action, $reducedMotion),
-          $pose === null ? [] : $presentation->collectActionPoseResources($actor, $pose, $reducedMotion));
+        $resources = $effects->collectActionPrefetchResources($actor, $action, $reducedMotion);
+        foreach ($poses as $pose) {
+          $resources = array_replace($resources, $presentation->collectActionPoseResources($actor, $pose, $reducedMotion));
+        }
+        return $resources;
       },
       $this->battleScene->getBattleResourceRequests());
     $this->focusedArtwork?->pollWhilePending();
@@ -448,7 +481,9 @@ class BattleScreen implements CanRender, CanUpdate
     if (!($runtime?->supports(\Ichiloto\Engine\Rendering\Transport\RendererSessionConfig::ASSET_HOLDS) ?? false)) { return null; }
     $hasScaledField = $runtime->supports(\Ichiloto\Engine\Rendering\Transport\RendererSessionConfig::SCALED_CANVAS_HOLDS)
       && \Ichiloto\Engine\Battle\Presentation\BattleFieldMotion::getScaledFrames($playback, false) !== [];
-    if (!$hasScaledField && !$playback->plan->requiresImagePreparation()) { return null; }
+    if (!$hasScaledField && !$playback->plan->requiresImagePreparation()
+      && !$this->battleScene->graphicalPresentation->hasInterceptionPresentation()
+      && $this->battleScene->graphicalPresentation->getPlaybackOwnedPoses($playback) === []) { return null; }
     return new \Ichiloto\Engine\Battle\Presentation\BattleCommandResourceStream($playback, $runtime->assetHolds,
       $runtime->getAssetRoot(), fn(): array => $this->collectCommandReturnResources($playback, $runtime),
       fn(): array => $this->battleScene->getBattleResourceRequests(),
@@ -456,7 +491,8 @@ class BattleScreen implements CanRender, CanUpdate
       $hasScaledField ? fn(array $scales): array => $this->battleScene->graphicalPresentation->collectScaledFieldResources($playback,
         $scales, $this->fieldWindow->getPoseElapsedSeconds(),
         $runtime->supports(\Ichiloto\Engine\Rendering\Transport\RendererSessionConfig::CANVAS_IMAGE_FLIP),
-        $runtime->supports(\Ichiloto\Engine\Rendering\Transport\RendererSessionConfig::CANVAS_IMAGE_BOTTOM_FADE)) : null);
+        $runtime->supports(\Ichiloto\Engine\Rendering\Transport\RendererSessionConfig::CANVAS_IMAGE_BOTTOM_FADE)) : null,
+      arena: $this->battleScene->graphicalPresentation->arena);
   }
 
   public function setCommandResourceStream(\Ichiloto\Engine\Battle\Presentation\BattleCommandResourceStream $stream): void
@@ -475,6 +511,11 @@ class BattleScreen implements CanRender, CanUpdate
   public function canPresentCommandFrame(): bool
   {
     return $this->commandResourceStream?->canPresentAt(\Ichiloto\Engine\Core\Clocks\RuntimeClock::getSeconds()) ?? true;
+  }
+
+  public function pollFormationArtwork(): bool
+  {
+    return isset($this->battleScene) ? $this->battleScene->pollFormationArtwork() : true;
   }
 
   /** The command owns these resources until disposal; Terminal and unsubscribed renderers keep their existing path. */
@@ -516,8 +557,11 @@ class BattleScreen implements CanRender, CanUpdate
   {
     $presentation = $this->battleScene->graphicalPresentation;
     $reducedMotion = \Ichiloto\Engine\UI\Accessibility::prefersReducedMotion();
-    $pose = $playback->plan->actionPoseOverride;
-    $selected = $pose === null ? [] : $presentation->collectActionPoseResources($playback->actor, $pose, $reducedMotion, $playback);
+    $selected = [];
+    foreach ($presentation->getPlaybackOwnedPoses($playback) as $pose) {
+      $selected = array_replace($selected,
+        $presentation->collectActionPoseResources($playback->actor, $pose, $reducedMotion, $playback));
+    }
     $resources = $playback->plan->hasCinematicStages()
       ? $presentation->collectReturnResources($playback,
         $this->fieldWindow->getPoseElapsedSeconds(), $reducedMotion,

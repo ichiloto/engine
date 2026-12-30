@@ -70,7 +70,11 @@ illegal, including an error received in the same read as ready.
 
 `NEW -> STARTING -> RUNNING -> STOPPING -> STOPPED` is the normal path. Startup
 launches the child, configures all three pipes as nonblocking, sends one hello,
-and services I/O until ready or the configured timeout (default 5 seconds).
+and services I/O until ready or the configured timeout (default 15 seconds).
+One deadline starts before process creation. It allows for the operating system
+to load a new executable as well as the renderer opening its first window.
+An explicit startup timeout replaces the entire budget. Output from the child
+does not extend it. A successful handshake returns immediately.
 Ready remains available as a typed event; keys received alongside it are preserved.
 An error during this handshake, invalid protocol, or early exit fails startup
 and performs bounded cleanup. `start()` cannot be called twice in a live session.
@@ -256,7 +260,11 @@ them to `RendererPresentation::acknowledge()`; keys remain in the input queue.
 
 Uploads target 32 KiB chunks and remain within the 4 MiB line limit. Intermediate
 packets use `present: false`; only the final `present: true` publishes the complete
-candidate. The receiver checks its text-layer and label limits on every staged
+candidate. If an update only adds or removes asset holds, every packet uses
+`present: false`. The renderer commits those requests on arrival and keeps the
+current picture on screen. The final acknowledgement completes the update.
+A reset always presents its final packet, even when it contains only holds.
+The receiver checks its text-layer and label limits on every staged
 packet, so a transaction sends its removals before its additions: no staged packet
 holds both the old screen's layers and the new one's, which together could exceed
 a limit neither screen does. Native validation failures keep the prior visible state and request
@@ -293,6 +301,23 @@ events as failures rather than confusing them with recoverable frame rejection.
 Wire size and successful pipe delivery do not establish native resource
 acceptance. See the separate [internal world source budget](presentation.md#internal-world-source-budget)
 and its retained-text fallback.
+
+## Reading battle frame traces
+
+With latency tracing enabled, match a queued presentation to the renderer's
+frame callbacks by `frame` within one renderer session. Use `generation` for
+transport acknowledgements. In a battle, group queued frames by
+`composition.drawing_frame`. Each group begins with a drawing update and
+includes any asset holds or releases that carry that drawing forward unchanged.
+Look for the first `paint_end` in the group. A replacement before paint may
+still carry the same drawing. Paint completion measures CPU work and cannot
+establish when a monitor displayed the result.
+
+During active command playback, the drawing records `command_tick` and the
+scheduled `impact_tick` on the command clock. The `source_frame` and
+`target_frame` fields identify the authored effect frames at that tick. A lane
+outside its active interval has a null frame. These fields remain local to the
+trace. They do not change the wire format or control battle timing.
 
 ## Asset hold feedback
 

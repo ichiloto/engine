@@ -6,6 +6,7 @@ namespace Ichiloto\Engine\UI\Presentation;
 
 use Ichiloto\Engine\Entities\Enumerations\WeaponType;
 use Ichiloto\Engine\Entities\Inventory\EquipmentSlotType;
+use Ichiloto\Engine\Entities\Inventory\InventoryIcon;
 use Ichiloto\Engine\Rendering\Presentation\Canvas\CanvasValidation;
 use Ichiloto\Engine\Rendering\Presentation\PresentationTextRun;
 use InvalidArgumentException;
@@ -22,7 +23,7 @@ final readonly class MenuRow
     public string $label,
     array $values = [],
     public MenuRowKind $kind = MenuRowKind::RECORD,
-    public WeaponType|EquipmentSlotType|string|null $icon = null,
+    public WeaponType|EquipmentSlotType|InventoryIcon|string|null $icon = null,
     public bool $selected = false,
     public bool $focused = false,
     public bool $disabled = false,

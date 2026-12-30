@@ -1,7 +1,8 @@
 <?php
 
+use Ichiloto\Engine\Animations\ActionMovement;
 use Ichiloto\Engine\Battle\BattleTurnTimings;
-use Ichiloto\Engine\Battle\Presentation\{BattleCommandPlayback, BattleCommandTimeline, BattlerPose, BattlePoseRole, BattlePoseSet};
+use Ichiloto\Engine\Battle\Presentation\{BattleCommandPlayback, BattleCommandTimeline, BattlerPose, BattlePoseRole, BattlePoseSet, BattleTravelPlan};
 use Ichiloto\Engine\Entities\{Character, Stats};
 
 it('finishes anchored recovery before an authored walk home without moving combat impact', function (float $pace) {
@@ -16,7 +17,7 @@ it('finishes anchored recovery before an authored walk home without moving comba
     ->and(array_find($plan->timeline->cueSchedule, fn($cue) => $cue['type'] === 'commandImpact')['frame'])
     ->toBe(array_find($ordinary->timeline->cueSchedule, fn($cue) => $cue['type'] === 'commandImpact')['frame']);
   $actor = new Character('Synthetic', 1, new Stats(currentHp: 100, totalHp: 100));
-  $set = new BattlePoseSet(['attack' => $pose, 'move' => new BattlerPose('walk.png')]);
+  $set = new BattlePoseSet(['attack' => $pose, 'walk-return' => new BattlerPose('walk.png', loop: false)]);
   $hits = 0;
   $playback = new BattleCommandPlayback($plan, $actor, [], BattlePoseRole::ATTACK, function () use (&$hits) { $hits++; }, static fn() => null);
   $playback->begin();
@@ -25,8 +26,8 @@ it('finishes anchored recovery before an authored walk home without moving comba
   expect($playback->getPoseRole($actor, $set))->toBe(BattlePoseRole::ATTACK)
     ->and($playback->getAdvanceFraction())->toBe(1.0)->and($hits)->toBe(1);
   $playback->update(($plan->phases['return']['start'] - $recovery) / 120);
-  expect($playback->getPoseRole($actor, $set))->toBe(BattlePoseRole::MOVE)
-    ->and($playback->getPoseElapsedSeconds($actor, BattlePoseRole::MOVE))->toBe(0.0);
+  expect($playback->getPoseRole($actor, $set))->toBe(BattlePoseRole::WALK_RETURN)
+    ->and($playback->getPoseElapsedSeconds($actor, BattlePoseRole::WALK_RETURN))->toBe(0.0);
   while (!$playback->isCompleted) { $playback->update($pace); }
   expect($playback->getPoseRole($actor, $set))->toBe(BattlePoseRole::IDLE)
     ->and($playback->getAdvanceFraction())->toBe(0.0)->and($hits)->toBe(1);
@@ -36,14 +37,17 @@ it('keeps movement artwork optional and yields to lifecycle and reduced-motion s
   $actor = new Character('Synthetic', 1, new Stats(currentHp: 100, totalHp: 100));
   $plan = new BattleCommandTimeline(new BattleTurnTimings(.2, .1, .1, .1, .1, .2, .1), movementPoses: true);
   $playback = new BattleCommandPlayback($plan, $actor, [], BattlePoseRole::ATTACK, static fn() => null, static fn() => null);
-  $set = new BattlePoseSet(['move' => new BattlerPose('walk.png')]);
+  $set = new BattlePoseSet(['move' => new BattlerPose('run.png'), 'walk' => new BattlerPose('walk.png', loop: false)]);
   expect($playback->getPoseRole($actor))->toBe(BattlePoseRole::IDLE)
     ->and($playback->getPoseRole($actor, $set, true))->toBe(BattlePoseRole::IDLE)
-    ->and($playback->getPoseRole($actor, $set))->toBe(BattlePoseRole::MOVE);
+    ->and($playback->getPoseRole($actor, new BattlePoseSet(['move' => $set->getPose(BattlePoseRole::MOVE)])))
+    ->toBe(BattlePoseRole::IDLE)
+    ->and($playback->getPoseRole($actor, $set))->toBe(BattlePoseRole::WALK);
   $playback->pause(); $playback->update(1);
-  expect($playback->getPoseElapsedSeconds($actor, BattlePoseRole::MOVE))->toBe(0.0);
+  expect($playback->getPoseElapsedSeconds($actor, BattlePoseRole::WALK))->toBe(0.0);
   $playback->resume(); $playback->update(.05);
-  expect($playback->getPoseElapsedSeconds($actor, BattlePoseRole::MOVE))->toBe(.05);
+  expect($playback->getPoseElapsedSeconds($actor, BattlePoseRole::WALK))->toBe(.05)
+    ->and($playback->getPoseDurationSeconds($actor, BattlePoseRole::WALK))->toBe(.2);
   $actor->stats->currentHp = 0;
   expect($playback->getPoseRole($actor, $set))->toBe(BattlePoseRole::KNOCKOUT);
   $actor->stats->currentHp = 100;
@@ -58,11 +62,17 @@ it('requires looping advance and permits an authored one-shot return without imp
   expect((new BattlePoseSet(['return' => $hop]))->getPose(BattlePoseRole::RETURNING))->toBe($hop);
   expect(fn() => new BattlePoseSet(['return' => new BattlerPose('hop.png', loop: false, impactFrame: 0)]))
     ->toThrow(InvalidArgumentException::class);
+  expect(fn() => new BattlePoseSet(['walk' => new BattlerPose('walk.png')]))
+    ->toThrow(InvalidArgumentException::class, 'A walk pose plays one step');
+  expect(fn() => new BattlePoseSet(['walk-return' => new BattlerPose('walk.png', loop: false, impactFrame: 0)]))
+    ->toThrow(InvalidArgumentException::class, 'movement poses carry no action impact anchor');
 });
 
 it('fits every hop entry across the return phase at different travel durations', function (float $duration) {
   $actor = new Character('Synthetic', 1, new Stats(currentHp: 100, totalHp: 100));
-  $plan = new BattleCommandTimeline(new BattleTurnTimings(.1, .1, .1, .1, .1, $duration, .1), movementPoses: true);
+  $travel = new BattleTravelPlan([[900, 400], [800, 400]], 750, 400, -1, 1000, 100 / $duration);
+  $plan = new BattleCommandTimeline(new BattleTurnTimings(.1, .1, .1, .1, .1, $duration, .1),
+    movementPoses: true, travel: $travel, movement: ActionMovement::RUN_TO_TARGET);
   $playback = new BattleCommandPlayback($plan, $actor, [], BattlePoseRole::ATTACK, static fn() => null, static fn() => null);
   $hop = new BattlerPose('graphical-canvas/synthetic-320x180.png', columns: 4, frames: [0,1,2,3], fps: 120, loop: false);
   $set = new BattlePoseSet(['return' => $hop]);

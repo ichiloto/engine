@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Ichiloto\Engine\Battle\Presentation;
 
+use Ichiloto\Engine\Animations\ActionMovement;
 use Ichiloto\Engine\Battle\BattleAction;
 use Ichiloto\Engine\Battle\BattleCommandCatalog;
 use Ichiloto\Engine\Battle\BattleCommandType;
@@ -16,6 +17,8 @@ enum BattlePoseRole: string
   case ATTACK = 'attack';
   case MOVE = 'move';
   case RETURNING = 'return';
+  case WALK = 'walk';
+  case WALK_RETURN = 'walk-return';
   case SKILL = 'skill';
   case MAGIC = 'magic';
   case SUMMON = 'summon';
@@ -30,6 +33,23 @@ enum BattlePoseRole: string
   /** An enemy that conceded the battle: it rests on screen out of the fight. */
   case CONCEDE = 'concede';
 
+  /** These poses can appear before a command or as a reaction to an already resolving action. */
+  public function usesSceneResources(): bool
+  {
+    return match ($this) {
+      self::IDLE, self::GUARD, self::DAMAGE, self::HEAL, self::AFFLICTED, self::ENHANCED,
+      self::KNOCKOUT, self::CONCEDE => true,
+      self::ATTACK, self::MOVE, self::RETURNING, self::WALK, self::WALK_RETURN, self::SKILL, self::MAGIC, self::SUMMON,
+      self::PETITION, self::ITEM => false,
+    };
+  }
+
+  /** These resting roles first need artwork when a condition presents them. */
+  public function isConditionPose(): bool
+  {
+    return $this === self::AFFLICTED || $this === self::ENHANCED;
+  }
+
   public static function getForAction(?BattleAction $action): self
   {
     return match (BattleCommandCatalog::getActionType($action)) {
@@ -40,6 +60,36 @@ enum BattlePoseRole: string
       BattleCommandType::GUARD => self::GUARD,
       BattleCommandType::SKILL, BattleCommandType::ESCAPE => self::SKILL,
     };
+  }
+
+  /** Short steps have their own artwork. Running poses belong to an admitted target route. */
+  public static function getForMovement(ActionMovement $movement, ?BattleTravelPlan $travel, bool $returning = false): ?self
+  {
+    if ($movement === ActionMovement::RUN_TO_TARGET && !($travel?->isPossible ?? false)) { return null; }
+    return self::getForDeclaredMovement($movement, $returning);
+  }
+
+  /** Focus prepares candidate movement art before the command knows its target route. */
+  public static function getForDeclaredMovement(ActionMovement $movement, bool $returning = false): ?self
+  {
+    return match ($movement) {
+      ActionMovement::STEP => $returning ? self::WALK_RETURN : self::WALK,
+      ActionMovement::RUN_TO_TARGET => $returning ? self::RETURNING : self::MOVE,
+      ActionMovement::STATIONARY, ActionMovement::FLASH_STEP, ActionMovement::FLASH_STEP_PAST_TARGET => null,
+    };
+  }
+
+  public function isMovementPose(): bool
+  {
+    return match ($this) {
+      self::MOVE, self::RETURNING, self::WALK, self::WALK_RETURN => true,
+      default => false,
+    };
+  }
+
+  public function isStepPose(): bool
+  {
+    return $this === self::WALK || $this === self::WALK_RETURN;
   }
 
   public static function getRestingRole(CharacterInterface $battler): self

@@ -21,7 +21,10 @@ use Ichiloto\Engine\UI\Accessibility;
 use Ichiloto\Engine\Util\Config\ProjectConfig;
 use Ichiloto\Engine\Util\Debug;
 use Ichiloto\Engine\Core\Clocks\RuntimeClock;
+use Ichiloto\Engine\Diagnostics\LatencyTrace;
 use Ichiloto\Engine\Rendering\Assets\{AssetHoldPreparation, AssetHoldPreparationState};
+use Ichiloto\Engine\Rendering\Sprites\PngAssetPreflight;
+use Ichiloto\Engine\Rendering\Transport\RendererSessionConfig;
 
 /** Owns one action's presentation lifetime, not its combat rules or the battle clock. */
 final class BattleCommandRunner
@@ -47,6 +50,12 @@ final class BattleCommandRunner
   private ?AssetHoldPreparation $resourcePreparation = null;
   private ?BattleCommandResourceStream $resourceStream = null;
   private bool $playbackStarted = false;
+  private float $deferredStageSeconds = 0;
+  /** @var list<int> */
+  private array $arenaReturns = [];
+  /** @var array<int, int> */
+  private array $stageExposures = [];
+  private ?bool $reducedExposures = null;
   private bool $resourceRefreshPending = false;
 
   /** @param list<CharacterInterface> $targets */
@@ -92,13 +101,16 @@ final class BattleCommandRunner
     }
     $actionPoseOverride = $resultsOnly || $animationId === null || !$this->context->ui->usesGraphicalField()
       ? null : $this->context->ui->getActionPose($actor, $pose, $animationId);
+    $targetClockFlashStep = $flashStep?->useTargetTimelineClock ? $flashStep : null;
     $flashStep = $travel?->isPossible ? $flashStep : null;
     if ($flashStep !== null && !$flashStep->supportsPose($actionPoseOverride)) {
       $travelFailure = new \RuntimeException('Flash step requires action transit cells and a planted first frame.');
       $flashStep = $travel = null;
     }
-    $movePose = $flashStep === null ? $this->context->ui->getActionPose($actor, BattlePoseRole::MOVE) : null;
-    $returnPose = $flashStep === null ? $this->context->ui->getActionPose($actor, BattlePoseRole::RETURNING) : null;
+    $moveRole = BattlePoseRole::getForMovement($movement, $travel);
+    $returnRole = BattlePoseRole::getForMovement($movement, $travel, returning: true);
+    $movePose = $moveRole === null ? null : $this->context->ui->getActionPose($actor, $moveRole);
+    $returnPose = $returnRole === null ? null : $this->context->ui->getActionPose($actor, $returnRole);
     $movementPoses = !$resultsOnly && !Accessibility::prefersReducedMotion() && ($movePose !== null || $returnPose !== null);
     $this->playback = new BattleCommandPlayback(new BattleCommandTimeline($timings, $source, $target, $terminalTarget, $resultsOnly,
       showAnnouncement: $announcement !== '', targetScale: $targetScale, sourceEffectAnchor: $sourceEffectAnchor,
@@ -107,7 +119,7 @@ final class BattleCommandRunner
       movePose: $movementPoses ? $movePose : null, returnPose: $movementPoses ? $returnPose : null,
       projectedRange: isset($target->defaults['rangeTiming']) ? $this->context->ui->measureActionRange($actor, $targets) : null,
       actionPoseOverride: $actionPoseOverride, flashStep: $flashStep, targetCount: count($targets),
-      targetImpactSeconds: $targetImpactSeconds, movement: $movement),
+      targetImpactSeconds: $targetImpactSeconds, movement: $movement, targetClockFlashStep: $targetClockFlashStep),
       $actor, $targets, $pose,
       function () use ($resolve): void {
         if (($refusal = $this->getExecutionRefusal()) !== null) {
@@ -135,12 +147,16 @@ final class BattleCommandRunner
     }
     try {
       $this->resourceStream = $this->context->ui->createCommandResourceStream($this->playback, RuntimeClock::getSeconds());
-      if ($this->resourceStream !== null) { $this->context->ui->setCommandResourceStream($this->resourceStream); }
+      if ($this->resourceStream !== null) {
+        $this->context->ui->setCommandResourceStream($this->resourceStream);
+        $this->arenaReturns = $this->playback->plan->getCinematicReturnFrames();
+      }
       $this->resourcePreparation = $this->resourceStream?->initialPreparation
         ?? $this->context->ui->prepareCommandResources($this->playback,
           RuntimeClock::getSeconds(), self::RESOURCE_PREPARATION_TIMEOUT_SECONDS);
     } catch (\InvalidArgumentException|\RuntimeException $failure) {
-      if ($this->context->ui->usesGraphicalField() && $this->playback->plan->requiresImagePreparation()) {
+      if ($this->context->ui->usesGraphicalField() && ($this->playback->plan->requiresImagePreparation()
+        || ($this->context->game->getRendererRuntime()?->supports(RendererSessionConfig::ASSET_HOLDS) ?? false))) {
         throw new \Ichiloto\Engine\Rendering\Transport\Exceptions\RendererTransportException(
           'Battle effect resource preparation failed: ' . $failure->getMessage(), previous: $failure);
       }
@@ -168,6 +184,11 @@ final class BattleCommandRunner
     if ($this->announcement === '') { $this->context->ui->hideMessage(); }
     $this->context->ui->bindCommandPosePoints($this->playback);
     $this->context->ui->fieldWindow->setCommandPlayback($this->playback);
+    if ($this->action !== null) {
+      LatencyTrace::record('battle.command.playback_started',
+        ['battle' => $this->context->ui->getBattleConfig()?->entryExecutionId,
+          'actor' => $this->playback->actor->name, 'action' => $this->action->name]);
+    }
     $this->playback->begin();
     $this->resourceStream?->afterAdvanceAt(RuntimeClock::getSeconds());
     return true;
@@ -177,6 +198,13 @@ final class BattleCommandRunner
   {
     if (!is_finite($seconds)) { throw new \InvalidArgumentException('Battle elapsed time must be finite.'); }
     if ($this->disposed) { return; }
+    // The current picture, its lookahead and any result layers must agree on
+    // sheet dimensions throughout this update, including split cue advances.
+    PngAssetPreflight::runWithSnapshot(fn() => $this->advancePlayback($seconds));
+  }
+
+  private function advancePlayback(float $seconds): void
+  {
     if ($this->resourcePreparation !== null && !$this->playbackStarted) {
       if (($refusal = $this->getExecutionRefusal()) !== null) {
         $this->beginRefusal($refusal);
@@ -186,12 +214,21 @@ final class BattleCommandRunner
       // This update includes time spent waiting. It cannot be charged to the command's first frame.
       $seconds = 0;
     }
-    $remaining = max(0, $seconds);
+    $previousFrame = $this->playback->session->currentFrame;
+    $active = max(0, $seconds);
+    if ($active > 0 && !$this->playback->isPaused) {
+      $active += $this->deferredStageSeconds;
+      $this->deferredStageSeconds = 0;
+    }
+    $active = $this->playback->consumeArenaReturnTime($active);
+    $remaining = $this->limitStageAdvance($active);
+    $defer = $active - $remaining;
     do {
       $advance = $this->resourceStream?->approveElapsedSeconds($remaining, RuntimeClock::getSeconds(),
         array_map(fn(array $result): float => $this->playback->getElapsedSecondsAtFrame($result['frame']), $this->scheduledResults)) ?? $remaining;
       $this->playback->update($advance);
       $this->showScheduledResults($this->playback->session->currentFrame);
+      $formationReady = $this->context->ui->pollFormationArtwork();
       if ($this->resourceRefreshPending && $this->resourcePreparation !== null) {
         // Actual results have committed. Newly known artwork is qualified before any further clock traversal.
         $this->resourceRefreshPending = false;
@@ -201,12 +238,21 @@ final class BattleCommandRunner
           catch (\InvalidArgumentException|\RuntimeException $failure) { $this->playback->recordPresentationFailure($failure); }
         }
       }
+      if (!$formationReady) { break; }
       $this->resourceStream?->afterAdvanceAt(RuntimeClock::getSeconds());
       $remaining = max(0, $remaining - $advance);
       if ($this->resourceStream === null || $advance <= 0 || $this->resourceStream->didResumeWait
-        || $this->playback->isCompleted || !$this->resourceStream->canPresentAt(RuntimeClock::getSeconds())) { break; }
-      // Warm decisions retain their unused active time. A readiness wait ends this update without catch-up.
+        || $this->playback->isCompleted || !$this->resourceStream->canAdvanceAt(RuntimeClock::getSeconds())) { break; }
+      // Carry only active time split at a visible boundary. A readiness wait
+      // breaks above and discards any remainder, including the deferred part.
+      if ($remaining <= 0 && $defer > 0) { $this->deferredStageSeconds = $defer; }
     } while ($remaining > 0);
+    foreach ($this->arenaReturns as $frame) {
+      if ($previousFrame < $frame && $this->playback->session->currentFrame >= $frame) {
+        $this->playback->beginArenaReturn();
+        break;
+      }
+    }
     if ($this->executionRefusal !== null && $this->playback->isCancelled) {
       $this->beginRefusal($this->executionRefusal);
     }
@@ -216,9 +262,37 @@ final class BattleCommandRunner
     }
   }
 
+  /** Give the returned field a full first exposure. Other transition drawings only need a guard against skipping. */
+  private function limitStageAdvance(float $seconds): float
+  {
+    if ($seconds <= 0 || $this->resourceStream === null) { return $seconds; }
+    $reduced = Accessibility::prefersReducedMotion();
+    if ($this->reducedExposures !== $reduced) {
+      // Playback moves forward. Consume each boundary once, even on long films.
+      $this->stageExposures = array_reverse($this->playback->plan->getCinematicTransitionExposures($reduced), true);
+      $this->reducedExposures = $reduced;
+    }
+    $now = $this->playback->elapsedSeconds;
+    while (($start = array_key_last($this->stageExposures)) !== null) {
+      if ($start <= $this->playback->session->currentFrame) {
+        array_pop($this->stageExposures);
+        continue;
+      }
+      $end = $this->stageExposures[$start];
+      if (in_array($start, $this->arenaReturns, true)) {
+        return min($seconds, max(0.0, $this->playback->getElapsedSecondsAtFrame($start) - $now));
+      }
+      if ($now + $seconds < $this->playback->getElapsedSecondsAtFrame($end)) { break; }
+      return max(0.0, $this->playback->getElapsedSecondsAtFrame($end - 1) - $now);
+    }
+    return $seconds;
+  }
+
   public function dispose(): void
   {
     $this->disposed = true;
+    $this->stageExposures = [];
+    $this->deferredStageSeconds = 0;
     if ($this->resourceStream !== null) {
       $this->resourceStream->release();
       $this->context->ui->releaseCommandResourceStream($this->resourceStream);
@@ -284,6 +358,9 @@ final class BattleCommandRunner
       elseif ($this->context->ui->usesGraphicalField() && $this->playback->plan->cinematicStage !== null
         && !$this->playback->plan->usesArenaImpact && !$scheduled
         && $this->playback->plan->hitFeedbackFrames === []) {
+        foreach ($this->playback->targets as $target) {
+          $this->playback->deferResultUntilReaction($target, $this->previousVitals[spl_object_id($target)][0]);
+        }
         $this->resultsPending = true;
       } else {
         $authoredImpact = $this->playback->plan->usesArenaImpact || $scheduled

@@ -13,10 +13,16 @@ enum ActionMovement: string
   case STATIONARY = 'stationary';
   case RUN_TO_TARGET = 'run-to-target';
   case FLASH_STEP = 'flash-step';
+  case FLASH_STEP_PAST_TARGET = 'flash-step-past-target';
 
   public function usesTargetRoute(): bool
   {
-    return $this === self::RUN_TO_TARGET || $this === self::FLASH_STEP;
+    return $this === self::RUN_TO_TARGET || $this->isFlashStep();
+  }
+
+  public function isFlashStep(): bool
+  {
+    return $this === self::FLASH_STEP || $this === self::FLASH_STEP_PAST_TARGET;
   }
 
   /** A run binding requires one opposing recipient and a melee action, including its authored targeting shape. */
@@ -45,6 +51,6 @@ enum ActionMovement: string
     if (!array_key_exists('movement', $data)) { return self::STEP; }
     $value = $data['movement'];
     return (is_string($value) ? self::tryFrom($value) : null)
-      ?? throw new InvalidArgumentException('Animation movement must be step, stationary, run-to-target or flash-step.');
+      ?? throw new InvalidArgumentException('Animation movement must be ' . implode(', ', array_column(self::cases(), 'value')) . '.');
   }
 }

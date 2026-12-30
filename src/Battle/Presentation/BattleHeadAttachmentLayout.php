@@ -31,7 +31,7 @@ final class BattleHeadAttachmentLayout
 
     /**
      * @param array<int, CanvasRectangle> $bodies Each battler's drawn body this frame.
-     * @param array<int, CanvasRectangle> $cursorBodies Stable bodies for undrawn cursor reservations during commands.
+     * @param array<int, CanvasRectangle|(\Closure(): CanvasRectangle)> $cursorBodies Resting poses for neighbouring cursor reservations.
      * @param list<CanvasRectangle> $drawnCursors Envelopes of actual cursors this frame.
      * @param array<int, float> $recoilClearance Horizontal room around unrelated obstacles for the owner's recoil.
      * @return array<int, list<array{entry: array, bounds: CanvasRectangle}>>
@@ -39,6 +39,22 @@ final class BattleHeadAttachmentLayout
     public function place(array $battlers, array $bodies, int $width, int $height, BattleConditionBadgeStyle $style,
         ?BattleTargetCursor $cursor, array $cursorBodies = [], array $drawnCursors = [], array $recoilClearance = []): array
     {
+        // Clear cured slots even on a frame with no remaining badges.
+        $active = [];
+        foreach ($battlers as $id => $battler) {
+            if (!$battler->isFighting || !isset($bodies[$id])) { continue; }
+            $entries = $this->slots->assign($battler, BattlerConditions::getEntries($battler));
+            $this->offsets[$battler] = array_intersect_key($this->offsets[$battler] ?? [], array_column($entries, null, 'slot'));
+            if ($entries !== []) { $active[$id] = $entries; }
+        }
+        if ($active === []) { return []; }
+
+        // A badge always reserves its own drawn position. Only another
+        // battler's badge can need this participant's resting pose.
+        if (count($active) === 1) { unset($cursorBodies[array_key_first($active)]); }
+        foreach ($cursorBodies as $id => $body) {
+            if ($body instanceof \Closure) { $cursorBodies[$id] = $body(); }
+        }
         $cursorEnvelopes = static fn(CanvasRectangle $body): array =>
             array_column($cursor?->getPlacementOptions($body, $width, $height) ?? [], 'envelope');
         $potential = array_map($cursorEnvelopes, $cursorBodies + $bodies);
@@ -54,10 +70,7 @@ final class BattleHeadAttachmentLayout
             $this->offsets[$battlers[$id]] = $offsets;
         };
         // Homes first, so a displaced badge never takes another battler's home.
-        foreach ($battlers as $id => $battler) {
-            if (!$battler->isFighting || !isset($bodies[$id])) { continue; }
-            $entries = $this->slots->assign($battler, BattlerConditions::getEntries($battler));
-            $this->offsets[$battler] = array_intersect_key($this->offsets[$battler] ?? [], array_column($entries, null, 'slot'));
+        foreach ($active as $id => $entries) {
             $cells[$id] = $this->getHeadCells($bodies[$id], $style, $cursor, $width, $height);
             $neighbours = array_values(array_diff_key($drawnBodies, [$id => true]));
             $margin = $recoilClearance[$id] ?? 0.0;

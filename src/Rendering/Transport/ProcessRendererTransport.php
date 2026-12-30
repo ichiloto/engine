@@ -119,12 +119,18 @@ final class ProcessRendererTransport implements RendererTransportInterface
             throw new RendererStartupException('Renderer rejected startup: ' . substr($event->message ?? '', 0, 1024));
           }
         }
-        if ($this->hasReady() && $this->isRunning()) {
+        if ($this->hasReady() && $this->isRunning() && $this->now < $deadline) {
           $this->state = RendererTransportState::RUNNING;
           return; // ready and all other complete events remain available to pollEvents().
         }
       }
-      throw new RendererStartupException('Timed out waiting for renderer ready.');
+      $progress = match (true) {
+        $this->hasReady() => 'ready received but startup did not finish',
+        $this->outbound->pendingBytes() > 0 => 'hello still queued',
+        $this->stdout !== '' => 'incomplete reply',
+        default => 'no ready reply',
+      };
+      throw new RendererStartupException("Timed out waiting for renderer ready after {$this->config->startupTimeout}s ($progress).");
     } catch (Throwable $error) {
       $this->recordStartupState('transport.startup.failed', ['error_type' => $error::class]);
       $this->fail(new RendererStartupException($error->getMessage(), previous: $error));
